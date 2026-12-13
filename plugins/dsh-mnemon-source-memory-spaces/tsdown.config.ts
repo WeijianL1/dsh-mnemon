@@ -1,16 +1,17 @@
 import { readFile } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { transform } from 'lightningcss'
 import { defineConfig } from 'tsdown'
 
 export default defineConfig([
 {
-  entry: ['src/native-cli.ts', 'src/contracts.ts', 'src/index.ts', 'src/provider-sdk.ts', 'src/testing.ts'], outDir: 'lib', format: 'esm', platform: 'node',
+  entry: ['src/native-cli.ts', 'src/contracts.ts', 'src/index.ts', 'src/provider-sdk.ts', 'src/testing.ts', 'src/space-identity.ts'], outDir: 'lib', format: 'esm', platform: 'node',
   target: 'es2024', dts: true, clean: true, fixedExtension: false, deps: { neverBundle: true },
 },
 {
   entry: { client: 'src/client.ts' }, outDir: 'lib', format: 'cjs', platform: 'browser',
-  target: 'es2022', dts: false, clean: false, fixedExtension: false,
+  target: 'es2022', minify: true, dts: false, clean: false, fixedExtension: false,
   outExtensions: () => ({ js: '.js', dts: '.d.ts' }),
   deps: { neverBundle: true },
   define: { 'process.env.NODE_ENV': JSON.stringify('production') },
@@ -18,10 +19,17 @@ export default defineConfig([
   plugins: [{
     name: 'source-presentation',
     resolveId(source: string, importer: string | undefined) {
+      if (importer !== undefined && source === './settings-locales.ts' && importer.replaceAll('\\', '/').endsWith('/src/client/settings-presentation.ts')) {
+        return '\0source-settings-locales.mjs'
+      }
       if (!source.endsWith('.module.css') || importer === undefined) return null
       return '\0source-css:' + resolve(dirname(importer), source) + '.mjs'
     },
     async load(id: string) {
+      if (id === '\0source-settings-locales.mjs') {
+        const localesPath = resolve(dirname(fileURLToPath(import.meta.url)), 'presentation/locales.json')
+        return `export { default as settingsLocales } from ${JSON.stringify(localesPath)} with { type: 'json' };`
+      }
       if (!id.startsWith('\0source-css:')) return null
       const path = id.slice('\0source-css:'.length, -'.mjs'.length)
       this.addWatchFile(path)

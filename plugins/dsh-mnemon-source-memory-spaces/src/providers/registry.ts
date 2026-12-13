@@ -1,11 +1,10 @@
-import type { MemoryProviderAdapter, MemoryProviderAdapterFactoryContext, MemoryProviderScoreSemantics } from './adapter.ts'
+import type { MemoryProviderAdapter, MemoryProviderAdapterFactoryContext } from './adapter.ts'
 
 export interface MemoryAdapterFactory<Id extends string, Context, Adapter extends { readonly id: Id }> {
   readonly id: Id
   create(context: Context): Adapter
 }
 
-/** Lifecycle-owned factory directory used by Provider plugins and the Host. */
 export class MemoryAdapterFactoryRegistry<Id extends string, Context, Adapter extends { readonly id: Id }> {
   private readonly factories = new Map<Id, MemoryAdapterFactory<Id, Context, Adapter>>()
 
@@ -38,11 +37,6 @@ export class MemoryAdapterFactoryRegistry<Id extends string, Context, Adapter ex
   ids(): Id[] {
     return [...this.factories.keys()]
   }
-}
-
-
-export interface MemoryProviderAdapterFactory extends MemoryAdapterFactory<string, MemoryProviderAdapterFactoryContext, MemoryProviderAdapter> {
-  scoreSemantics: MemoryProviderScoreSemantics
 }
 
 export class MemoryProviderAdapterRegistry extends MemoryAdapterFactoryRegistry<string, MemoryProviderAdapterFactoryContext, MemoryProviderAdapter> {}

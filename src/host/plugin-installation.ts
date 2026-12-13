@@ -2,17 +2,14 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, normalize, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { HostContextShape } from './dsh.ts'
+import { resolveProfileBaseDir } from './config/index.ts'
 import { runProcess, type ProcessRunner } from './process.ts'
 import type { MemoryPluginLoader } from './plugin-management.ts'
 import { parseSemver, resolveExecutable } from './version-updates.ts'
 import type { MemoryPluginInstallResult, MemoryPluginInstallationEnvironment, MemoryPluginInspection, MemoryPluginKind } from './view-protocol.ts'
+import { STARTER_ENHANCEMENT_PACKAGES } from './starter-components.ts'
 
 const PACKAGE = /^(?:@[a-z0-9._-]+\/)?dsh-mnemon-(source|strategy)-[a-z0-9][a-z0-9._-]*$/u
-const SUGGESTIONS = [
-  'dsh-mnemon-strategy-scoped',
-  'dsh-mnemon-strategy-light-context',
-  'dsh-mnemon-strategy-auto-capture',
-] as const
 const FETCH_TIMEOUT_MS = 10_000
 const INSTALL_TIMEOUT_MS = 10 * 60_000
 
@@ -33,7 +30,7 @@ interface Profile {
 }
 
 interface DshCommand { command: string; prefix: string[] }
-export interface MemoryPluginInstallationDependencies {
+export interface PluginInstallDeps {
   processRunner?: ProcessRunner
   fetchPackage?: (packageName: string, tag: string) => Promise<unknown>
   resolveDshCommand?: () => DshCommand | undefined
@@ -96,11 +93,8 @@ async function fetchPackage(packageName: string, tag: string): Promise<unknown> 
 }
 
 function profileFrom(ctx: HostContextShape): Profile | undefined {
-  const loader = ctx.get('loader') as Partial<MemoryPluginLoader> | undefined
-  const anchor = loader?.config?.baseUrl ?? loader?.context?.baseUrl
-  if (anchor === undefined) return undefined
-  let anchorPath: string
-  try { anchorPath = anchor.startsWith('file:') ? fileURLToPath(anchor) : resolve(anchor) } catch { return undefined }
+  const anchorPath = resolveProfileBaseDir(ctx)
+  if (anchorPath === undefined) return undefined
   const directory = manifest(join(anchorPath, 'package.json'))?.name?.startsWith('dsh-profile-') === true ? anchorPath : dirname(anchorPath)
   const value = manifest(join(directory, 'package.json'))
   if (!value?.name?.startsWith('dsh-profile-')) return undefined
@@ -116,14 +110,14 @@ function installed(profile: Profile | undefined, packageName: string): boolean {
 }
 
 export class MemoryPluginInstallation {
-  readonly suggestions = [...SUGGESTIONS]
+  readonly suggestions = [...STARTER_ENHANCEMENT_PACKAGES]
   private readonly runner: ProcessRunner
   private readonly fetcher: (packageName: string, tag: string) => Promise<unknown>
   private readonly command: () => DshCommand | undefined
   private readonly currentVersion: string
   private queue: Promise<unknown> = Promise.resolve()
 
-  constructor(private readonly ctx: HostContextShape, dependencies: MemoryPluginInstallationDependencies = {}) {
+  constructor(private readonly ctx: HostContextShape, dependencies: PluginInstallDeps = {}) {
     this.runner = dependencies.processRunner ?? runProcess
     this.fetcher = dependencies.fetchPackage ?? fetchPackage
     this.command = dependencies.resolveDshCommand ?? dshCommand

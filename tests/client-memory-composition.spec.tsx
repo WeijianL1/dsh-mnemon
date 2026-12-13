@@ -1,15 +1,30 @@
 // @vitest-environment jsdom
 import { useMemo, useRef } from 'react'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MnemonClient } from '../src/client/api.ts'
+import { MnemonChangeSignal } from '../src/client/change-signal.ts'
 import { CompositionBoard, type ComponentSettingsRenderer, type LayerSettings } from '../src/client/CompositionBoard.tsx'
 import { translateEn, translateZh, type MnemonTranslate } from '../src/client/locales.ts'
+import { MnemonSettingsCard } from '../src/client/MnemonSettingsCard.tsx'
+import { MnemonRowHead, MnemonRowHeadSeat } from '../src/client/row-head.tsx'
+import { MnemonSettingsTabSeat } from '../src/client/settings-tab-seat.ts'
 import { useViewFeedback } from '../src/client/view-feedback.tsx'
 import { useViewStore } from '../src/client/view-store.ts'
-import type { ClientConnectionHandle, MemoryCompositionStatus, MemoryPluginEntryView, MemoryViewConfigurationRequest, MemoryViewDashboard } from '../src/host/protocol.ts'
+import type { ClientConnectionHandle, Config, MemoryCompositionStatus, MemoryPluginEntryView, MemoryViewConfigurationRequest, MemoryViewDashboard, MnemonSyncGitHubStatus } from '../src/host/protocol.ts'
+import { liveSettingsScope, settingsScope } from './helpers/settings-scope.ts'
+import { hoverTooltip, unhoverTooltip } from './helpers/tooltip-hover.ts'
 
 afterEach(cleanup)
+
+globalThis.ResizeObserver ??= class {
+  constructor(private readonly callback: ResizeObserverCallback) {}
+  observe(target: Element): void {
+    this.callback([{ target, borderBoxSize: [{ inlineSize: 0, blockSize: 0 }] } as unknown as ResizeObserverEntry], this as unknown as ResizeObserver)
+  }
+  unobserve(): void {}
+  disconnect(): void {}
+} as unknown as typeof ResizeObserver
 
 const checked = (element: HTMLElement) => element.getAttribute('aria-checked') === 'true'
 const disabled = (element: HTMLElement) => (element as HTMLButtonElement).disabled
@@ -209,10 +224,17 @@ describe('memory composition board', () => {
     const { connection } = fixture([threeTier, { ...needy, ...on }, source('runtime'), source('memory-spaces')])
     render(<Composition connection={connection} language="en" system={system({ runtime: true, 'memory-spaces': true })} t={translateEn} />)
     await waitFor(() => expect(within(row('Memory Spaces')).getByText('Running')).toBeTruthy())
-    // Each row names what it relates to at a glance; the page says which way.
-    expect(within(row('Memory Spaces')).getByTitle('“Active capture” depends on it').textContent).toBe('Active capture')
-    expect(within(row('Active capture')).getByTitle('Needs “Memory Spaces”').textContent).toBe('Memory Spaces')
-    expect(within(row('Runtime Memory')).queryByTitle(/depends on it|Needs/u)).toBeNull()
+    const spacesChip = within(row('Memory Spaces')).getByRole('button', { name: 'Active capture' })
+    expect(spacesChip.getAttribute('title')).toBeNull()
+    hoverTooltip(spacesChip)
+    expect(screen.getByRole('tooltip').textContent).toBe('“Active capture” depends on it')
+    unhoverTooltip(spacesChip)
+    const captureChip = within(row('Active capture')).getByRole('button', { name: 'Memory Spaces' })
+    expect(captureChip.getAttribute('title')).toBeNull()
+    hoverTooltip(captureChip)
+    expect(screen.getByRole('tooltip').textContent).toBe('Needs “Memory Spaces”')
+    unhoverTooltip(captureChip)
+    expect(within(row('Runtime Memory')).queryByRole('button', { name: /Active capture|Memory Spaces/u })).toBeNull()
     const spaces = openDetails('Memory Spaces')
     expect(within(spaces).getByText('Shipped')).toBeTruthy()
     expect(within(spaces).getByText('dsh-mnemon-source-memory-spaces')).toBeTruthy()
@@ -564,5 +586,409 @@ describe('memory composition board', () => {
     fireEvent.click(within(related).getByRole('button', { name: 'Close' }))
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(screen.getByRole('switch', { name: 'Active capture' })).toBeTruthy()
+  })
+})
+
+describe('Memory enhancement settings', () => {
+  const FEATURES = [
+    ['capture', 'dsh-mnemon-strategy-auto-capture', 'Active capture', '主动记录'],
+    ['light', 'dsh-mnemon-strategy-light-context', 'Light context', '轻量上下文'],
+    ['scoped', 'dsh-mnemon-strategy-scoped', 'Scoped composition', '范围组合'],
+  ] as const
+
+  const SYNCING: Config = { storageScope: 'global', syncEnabled: true }
+  const openStorageTab = async () => fireEvent.click(await screen.findByRole('tab', { name: '存储' }))
+
+  function readyScope(value: Config = { storageScope: 'global' }) {
+    return settingsScope<Config>({
+      status: 'ready',
+      value,
+      base: {}, user: {}, revision: 0, writable: true, mode: 'host',
+    })
+  }
+
+  function featureEntry([entryId, packageName, label, zh]: typeof FEATURES[number]): MemoryPluginEntryView {
+    return {
+      entryId, packageName, typeId: entryId, strategyTypeId: 'default-three-tier', slot: entryId,
+      roles: ['strategy-extension'], label: { en: label, 'zh-CN': zh },
+      description: { en: label, 'zh-CN': zh }, fields: [],
+      provides: [{ id: `strategy.default-three-tier.${entryId}`, exclusive: true }],
+      requires: ['strategy.default-three-tier'], requiredBy: [],
+      enabled: false, active: false, writable: true, config: {},
+    }
+  }
+
+  const THREE_TIER: MemoryPluginEntryView = {
+    entryId: 'mnemon-strategy-default-three-tier', packageName: 'dsh-mnemon-strategy-default-three-tier', typeId: 'default-three-tier',
+    roles: ['strategy'], label: { en: 'Layered strategy', 'zh-CN': '分层策略' }, description: { en: '', 'zh-CN': '' }, fields: [],
+    provides: [{ id: 'strategy', exclusive: false }, { id: 'strategy.default-three-tier', exclusive: false }], requires: [], requiredBy: [],
+    enabled: true, active: true, writable: true, config: {},
+  }
+
+  function settingsCardFixture(options: { writable?: boolean; failApply?: boolean; failRefreshAfterApply?: boolean; unavailable?: boolean; github?: MnemonSyncGitHubStatus } = {}) {
+    let applied = false
+    let dashboard: MemoryViewDashboard = {
+      revision: 'view-1', writable: options.writable !== false, strategyTypeId: 'default-three-tier',
+      entries: [THREE_TIER, ...FEATURES.map(featureEntry)], currentUnavailable: 'no-session', sources: [], diagnostics: [],
+      pluginInstallation: { supported: false, reason: 'loader-unavailable', suggestions: [] },
+    }
+    const call = vi.fn(async (channel: string, endpoint: string, payload: unknown) => {
+      if (channel === '/dsh-mnemon-view' && endpoint === 'dashboard') {
+        if (options.unavailable) return { ok: false as const, error: { code: 'internal' as const, message: 'dashboard failed', details: {} } }
+        if (options.failRefreshAfterApply && applied) return { ok: false as const, error: { code: 'internal' as const, message: 'refresh failed', details: {} } }
+        return { ok: true as const, value: structuredClone(dashboard) }
+      }
+      if (channel === '/dsh-mnemon-view-settings' && endpoint === 'apply') {
+        if (options.failApply) return { ok: false as const, error: { code: 'internal' as const, message: 'Memory plugin graph conflict', details: {} } }
+        const request = (payload as { configuration: MemoryViewConfigurationRequest }).configuration
+        dashboard = {
+          ...dashboard,
+          revision: 'view-2',
+          entries: dashboard.entries.map(item => request.entries[item.entryId] === undefined
+            ? item
+            : { ...item, ...request.entries[item.entryId], active: request.entries[item.entryId]!.enabled }),
+        }
+        applied = true
+        return { ok: true as const, value: { saved: true as const } }
+      }
+      if (channel === '/dsh-mnemon-read' && endpoint === 'task-agent-models') return { ok: true as const, value: { groups: [], failures: [] } }
+      if (channel === '/dsh-mnemon-read' && endpoint === 'provider-services') return { ok: true as const, value: { providers: [], items: [], generatedAt: '' } }
+      if (channel === '/dsh-mnemon-pack' && endpoint === 'target') return { ok: true as const, value: { root: '/root/.mnemon', scope: 'global' as const } }
+      if (channel === '/dsh-mnemon-sync' && endpoint === 'status') return {
+        ok: true as const,
+        value: {
+          configured: false,
+          config: {
+            branch: 'mnemon-sync', subdir: 'mnemon/', hasToken: false, credentialSource: 'none' as const,
+            authorName: 'dsh-mnemon sync', authorEmail: 'mnemon@localhost',
+          },
+          configPath: '/root/.mnemon/state/sync-git.json', mirrorPath: '/root/.mnemon/state/sync/git',
+          git: { available: true, required: '2.20' }, remote: { reachable: false, branchExists: false },
+        },
+      }
+      if (channel === '/dsh-mnemon-sync' && endpoint === 'github-status') return {
+        ok: true as const,
+        value: options.github ?? { available: false, signedIn: false, writable: false },
+      }
+      if (channel === '/dsh-mnemon-sync' && endpoint === 'github-repositories') return {
+        ok: true as const,
+        value: { login: 'octocat', repositories: [] },
+      }
+      if (channel === '/dsh-mnemon-review' && endpoint === 'view') return {
+        ok: true as const,
+        value: { path: '/root/.mnemon/state/review-ledger.json', entries: [], pending: 0 },
+      }
+      return { ok: false as const, error: { code: 'internal' as const, message: `unsupported ${channel} ${endpoint}`, details: {} } }
+    })
+    return { call, connection: { rpc: { call }, isLoopback: true } as ClientConnectionHandle }
+  }
+
+  it('shows only user-facing built-in behavior switches', async () => {
+    const { connection } = settingsCardFixture()
+    render(<MnemonSettingsCard scope={readyScope()} connection={connection} />)
+
+    expect(await screen.findByRole('heading', { name: '记忆组合' })).toBeTruthy()
+    for (const label of ['主动记录', '轻量上下文', '范围组合']) {
+      expect(screen.getByRole('switch', { name: label }).getAttribute('aria-checked')).toBe('false')
+    }
+    expect(screen.queryByText(/dsh-mnemon-strategy-/u)).toBeNull()
+    expect(screen.queryByRole('button', { name: /安装|发现/u })).toBeNull()
+  })
+
+  it('applies one enhancement directly without exposing the underlying graph', async () => {
+    const { connection, call } = settingsCardFixture()
+    render(<MnemonSettingsCard scope={readyScope()} connection={connection} sessionId="session-1" workspaceId="workspace-1" />)
+
+    const captureSwitch = await screen.findByRole('switch', { name: '主动记录' })
+    fireEvent.click(captureSwitch)
+    expect(captureSwitch.getAttribute('aria-checked')).toBe('true')
+
+    await waitFor(() => expect(call).toHaveBeenCalledWith('/dsh-mnemon-view-settings', 'apply', {
+      configuration: {
+        expectedRevision: 'view-1', strategyTypeId: 'default-three-tier',
+        entries: { capture: { enabled: true, config: {} } },
+      },
+      confirmed: true, sessionId: 'session-1', workspaceId: 'workspace-1',
+    }))
+    await waitFor(() => expect(screen.getByRole('switch', { name: '主动记录' }).getAttribute('aria-checked')).toBe('true'))
+    expect(call.mock.calls.some(([, endpoint]) => endpoint === 'inspect-plugin' || endpoint === 'install-plugin')).toBe(false)
+  })
+
+  it('restores the switch and reports neutral copy when an enhancement cannot be applied', async () => {
+    const { connection } = settingsCardFixture({ failApply: true })
+    render(<MnemonSettingsCard scope={readyScope()} connection={connection} />)
+
+    const light = await screen.findByRole('switch', { name: '轻量上下文' })
+    fireEvent.click(light)
+    await waitFor(() => expect(light.getAttribute('aria-checked')).toBe('false'))
+    expect((await screen.findByRole('alert')).textContent).toBe('未能应用修改，已保留原来的设置。重试')
+    expect(screen.queryByText(/plugin graph|插件图/iu)).toBeNull()
+  })
+
+  it('keeps a committed value and prevents stale writes when only refresh fails', async () => {
+    const { connection } = settingsCardFixture({ failRefreshAfterApply: true })
+    render(<MnemonSettingsCard scope={readyScope()} connection={connection} />)
+
+    const captureSwitch = await screen.findByRole('switch', { name: '主动记录' }) as HTMLButtonElement
+    fireEvent.click(captureSwitch)
+    await waitFor(() => expect(captureSwitch.getAttribute('aria-checked')).toBe('true'))
+    await waitFor(() => expect(captureSwitch.disabled).toBe(true))
+    expect(screen.getByRole('alert').textContent).toBe('设置已更新，但状态刷新失败；请重新打开此页面。')
+  })
+
+  it('uses English feature copy and honors a read-only Host', async () => {
+    const { connection } = settingsCardFixture({ writable: false })
+    render(<MnemonSettingsCard scope={readyScope()} connection={connection} t={translateEn} language="en" />)
+
+    expect(await screen.findByRole('heading', { name: 'Memory composition' })).toBeTruthy()
+    for (const label of FEATURES.map(([, , label]) => label)) {
+      expect((screen.getByRole('switch', { name: label }) as HTMLButtonElement).disabled).toBe(true)
+    }
+    expect(screen.queryByText(/dsh-mnemon-strategy-/u)).toBeNull()
+  })
+
+  it('stops showing a leftover device code once the account is signed in', async () => {
+    const { connection, call } = settingsCardFixture({
+      github: {
+        available: true, signedIn: true, writable: true, login: 'octocat',
+        flow: { userCode: '2654-9D74', verificationUri: 'https://github.com/login/device', expiresAt: new Date(Date.now() + 600_000).toISOString(), intervalMs: 5_000 },
+      },
+    })
+    render(<MnemonSettingsCard scope={readyScope(SYNCING)} connection={connection} />)
+
+    expect(await screen.findByText('已登录 @octocat')).toBeTruthy()
+    expect(screen.queryByText('2654-9D74')).toBeNull()
+    expect(screen.queryByText('在 GitHub 页面输入这个设备码：')).toBeNull()
+    await waitFor(() => expect(call).toHaveBeenCalledWith('/dsh-mnemon-sync', 'github-repositories', {}))
+  })
+
+  it('offers a GitHub sign-in or an address first, and keeps the branch, directory and author under Advanced', async () => {
+    const { connection } = settingsCardFixture({ github: { available: true, signedIn: false, writable: true } })
+    render(<MnemonSettingsCard scope={readyScope(SYNCING)} connection={connection} />)
+    await openStorageTab()
+
+    expect(await screen.findByRole('button', { name: '使用 GitHub 登录' })).toBeTruthy()
+    expect(screen.getByRole('radio', { name: '仓库地址' })).toBeTruthy()
+    expect(screen.queryByPlaceholderText('搜索仓库，或输入新仓库名')).toBeNull()
+    expect(screen.queryByLabelText('分支')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /^高级设置/u }))
+    expect((screen.getByLabelText('分支') as HTMLInputElement).value).toBe('mnemon-sync')
+    expect((screen.getByLabelText('仓库内目录') as HTMLInputElement).value).toBe('mnemon/')
+    expect((within(screen.getByRole('radiogroup', { name: '提交者' })).getByRole('radio', { name: '默认' }) as HTMLInputElement).checked).toBe(true)
+    expect(screen.getByText('优先使用本机 Git 身份；没有配置时以 dsh-mnemon sync <mnemon@localhost> 提交')).toBeTruthy()
+    cleanup()
+
+    const signedIn = settingsCardFixture({ github: { available: true, signedIn: true, writable: true, login: 'octocat' } })
+    render(<MnemonSettingsCard scope={readyScope(SYNCING)} connection={signedIn.connection} />)
+    await openStorageTab()
+
+    expect(await screen.findByPlaceholderText('搜索仓库，或输入新仓库名')).toBeTruthy()
+    expect(await screen.findByText('账号下还没有仓库，输入名称即可新建')).toBeTruthy()
+  })
+
+  it('keeps the Git sync row silent until the switch turns it on', async () => {
+    const mutate = vi.fn(async () => {})
+    const scope = liveSettingsScope<Config>({ status: 'ready', value: { storageScope: 'global' }, base: {}, user: {}, revision: 0, writable: true, mode: 'host' }, mutate)
+    const { connection, call } = settingsCardFixture({ github: { available: true, signedIn: false, writable: true } })
+    render(<MnemonSettingsCard scope={scope} connection={connection} />)
+    await openStorageTab()
+
+    const offSwitch = await screen.findByRole('switch', { name: 'Git 同步' })
+    expect(offSwitch.getAttribute('aria-checked')).toBe('false')
+    expect(screen.getByText('把上述组件的数据同步到 Git 仓库；不含第三方 Provider 与密钥')).toBeTruthy()
+    expect(screen.queryByText('选择保存记忆的 Git 仓库')).toBeNull()
+    expect(screen.queryByRole('button', { name: '使用 GitHub 登录' })).toBeNull()
+    expect(call.mock.calls.filter(([channel]) => channel === '/dsh-mnemon-sync')).toEqual([])
+
+    fireEvent.click(offSwitch)
+    await waitFor(() => expect(mutate).toHaveBeenCalledWith([{ op: 'set', path: ['syncEnabled'], value: true }]))
+    await waitFor(() => expect(screen.getByRole('switch', { name: 'Git 同步' }).getAttribute('aria-checked')).toBe('true'))
+    expect(await screen.findByText('选择保存记忆的 Git 仓库')).toBeTruthy()
+    await waitFor(() => expect(call).toHaveBeenCalledWith('/dsh-mnemon-sync', 'status', {}))
+  })
+
+  it('waits for the Host to take the switch before it reports Git and the remote', async () => {
+    const mutate = vi.fn(async () => {})
+    const scope = liveSettingsScope<Config>({ status: 'ready', value: { storageScope: 'global' }, base: {}, user: {}, revision: 0, writable: true, mode: 'host' }, mutate)
+    const { connection, call } = settingsCardFixture({ github: { available: true, signedIn: false, writable: true } })
+    const answer = call.getMockImplementation()!
+    let statusReads = 0
+    call.mockImplementation(async (channel: string, endpoint: string, payload: unknown) => {
+      if (channel === '/dsh-mnemon-sync' && endpoint === 'status' && statusReads++ === 0) return {
+        ok: true as const,
+        value: {
+          enabled: false, configured: false,
+          config: { branch: 'mnemon-sync', subdir: 'mnemon/', hasToken: false, credentialSource: 'none' as const, authorName: 'dsh-mnemon sync', authorEmail: 'mnemon@localhost' },
+          configPath: '/root/.mnemon/state/sync-git.json', mirrorPath: '/root/.mnemon/state/sync/git',
+          git: { available: false, required: '2.20' }, remote: { reachable: false, branchExists: false },
+        },
+      }
+      return answer(channel, endpoint, payload)
+    })
+    render(<MnemonSettingsCard scope={scope} connection={connection} />)
+    await openStorageTab()
+
+    fireEvent.click(await screen.findByRole('switch', { name: 'Git 同步' }))
+    expect(await screen.findByText('选择保存记忆的 Git 仓库')).toBeTruthy()
+    expect(statusReads).toBeGreaterThanOrEqual(2)
+    expect(screen.queryByText(/同步需要 Git/)).toBeNull()
+  })
+
+  it('hides the enhancements and keeps the other settings when the View dashboard fails', async () => {
+    const { connection, call } = settingsCardFixture({ unavailable: true })
+    render(<MnemonSettingsCard scope={readyScope()} connection={connection} />)
+
+    await waitFor(() => expect(call).toHaveBeenCalledWith('/dsh-mnemon-view', 'dashboard', {}))
+    await waitFor(() => expect(screen.queryByRole('heading', { name: '记忆组合' })).toBeNull())
+    expect(screen.queryByText(/dashboard failed/u)).toBeNull()
+    expect(screen.getAllByRole('tab').map(tab => tab.textContent)).toEqual(['存储', '通用'])
+    expect(screen.getByRole('heading', { name: '存储' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('tab', { name: '通用' }))
+    expect(screen.getByRole('heading', { name: '界面' })).toBeTruthy()
+  })
+})
+
+describe('Settings page tabs', () => {
+  const tab = (name: string) => within(screen.getByRole('tablist', { name: 'Settings sections' })).getByRole('tab', { name })
+  const sectionTitles = () => screen.getAllByRole('heading', { level: 4 }).map(heading => heading.textContent)
+
+  const scope = () => settingsScope<Config>({ status: 'ready', value: { storageScope: 'global' }, base: {}, user: {}, revision: 0, writable: true, mode: 'host' })
+
+  it('groups the page into Composition, Storage and General tabs and opens on Composition', async () => {
+    const { connection } = fixture([threeTier, capture])
+    render(<MnemonSettingsCard scope={scope()} connection={connection} t={translateEn} language="en" />)
+
+    expect(await screen.findByRole('heading', { name: 'Memory composition' })).toBeTruthy()
+    expect(within(screen.getByRole('tablist', { name: 'Settings sections' })).getAllByRole('tab').map(item => item.textContent)).toEqual(['Composition', 'Storage', 'General'])
+    expect(tab('Composition').getAttribute('aria-selected')).toBe('true')
+    expect(sectionTitles()).toEqual(['Memory composition'])
+
+    fireEvent.click(tab('Storage'))
+    expect(tab('Storage').getAttribute('aria-selected')).toBe('true')
+    expect(sectionTitles()).toEqual(['Storage'])
+
+    fireEvent.click(tab('General'))
+    expect(sectionTitles()).toEqual(['Memory writes', 'Task Agent', 'Interface'])
+  })
+
+  it('keeps an unapplied edit when another tab is opened and closed', async () => {
+    const { connection } = fixture([threeTier, capture])
+    render(<MnemonSettingsCard scope={scope()} connection={connection} t={translateEn} language="en" />)
+    await screen.findByRole('heading', { name: 'Memory composition' })
+
+    fireEvent.click(tab('Storage'))
+    fireEvent.click(screen.getByRole('button', { name: /^Storage scope /u }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Workspace/u }))
+    expect(screen.getByRole('button', { name: 'Apply' })).toBeTruthy()
+
+    fireEvent.click(tab('General'))
+    fireEvent.click(tab('Storage Unsaved changes'))
+    expect(screen.getByRole('button', { name: /^Storage scope Workspace/u })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Apply' })).toBeTruthy()
+  })
+
+  it('brings the board back into view from another tab when a change made elsewhere is shown', async () => {
+    const { connection, switchElsewhere } = fixture([threeTier, capture])
+    const componentChanges = new MnemonChangeSignal()
+    const scrollIntoView = vi.fn()
+    const originalScrollIntoView = Element.prototype.scrollIntoView
+    Element.prototype.scrollIntoView = scrollIntoView
+    try {
+      render(<MnemonSettingsCard scope={scope()} connection={connection} componentChanges={componentChanges} t={translateEn} language="en" />)
+      await screen.findByRole('heading', { name: 'Memory composition' })
+      fireEvent.click(tab('Storage'))
+
+      switchElsewhere('mnemon-strategy-auto-capture', true)
+      act(() => componentChanges.bump())
+      const toast = await screen.findByRole('alert')
+      fireEvent.click(within(toast).getByRole('button', { name: 'Show' }))
+
+      expect(tab('Composition').getAttribute('aria-selected')).toBe('true')
+      expect(sectionTitles()).toEqual(['Memory composition'])
+      expect(scrollIntoView).toHaveBeenCalledTimes(1)
+      expect(scrollIntoView.mock.contexts[0]).toBe(screen.getByRole('region', { name: 'Memory composition' }))
+      expect(document.activeElement).toBe(screen.getByRole('region', { name: 'Memory composition' }))
+    } finally {
+      Element.prototype.scrollIntoView = originalScrollIntoView
+    }
+  })
+
+  it('reopens on the tab chosen last, as after leaving for a component page and coming back', async () => {
+    const { connection } = fixture([threeTier, capture])
+    const tabs = new MnemonSettingsTabSeat()
+    const first = render(<MnemonSettingsCard scope={scope()} connection={connection} settingsTab={tabs} t={translateEn} language="en" />)
+    await screen.findByRole('heading', { name: 'Memory composition' })
+    fireEvent.click(tab('General'))
+    first.unmount()
+
+    render(<MnemonSettingsCard scope={scope()} connection={connection} settingsTab={tabs} t={translateEn} language="en" />)
+    expect(tab('General').getAttribute('aria-selected')).toBe('true')
+    expect(sectionTitles()).toEqual(['Memory writes', 'Task Agent', 'Interface'])
+  })
+
+  it('marks the Storage tab while it holds an edit that is not applied', async () => {
+    const { connection } = fixture([threeTier, capture])
+    render(<MnemonSettingsCard scope={scope()} connection={connection} t={translateEn} language="en" />)
+    await screen.findByRole('heading', { name: 'Memory composition' })
+
+    fireEvent.click(tab('Storage'))
+    fireEvent.click(screen.getByRole('button', { name: /^Storage scope /u }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Workspace/u }))
+    fireEvent.click(tab('General'))
+    expect(tab('Storage Unsaved changes')).toBeTruthy()
+
+    fireEvent.click(tab('Storage Unsaved changes'))
+    fireEvent.click(screen.getByRole('button', { name: 'Discard' }))
+    expect(tab('Storage')).toBeTruthy()
+  })
+
+  it('places its headings below DSH\'s h3 page title, and one level deeper for groups', async () => {
+    const { connection } = fixture([threeTier, capture])
+    render(<MnemonSettingsCard scope={scope()} connection={connection} t={translateEn} language="en" />)
+    expect(await screen.findByRole('heading', { name: 'Memory composition', level: 4 })).toBeTruthy()
+    expect(screen.getByRole('heading', { name: 'Enhancements', level: 5 })).toBeTruthy()
+  })
+})
+
+describe('component page head on DSH\'s row page', () => {
+  const rowSubject = (rowId: string, pkg = 'dsh-mnemon') => ({
+    kind: 'row' as const,
+    pkg: { name: pkg, installed: true, availability: 'profile' as const, official: false, enabled: true, rows: [] },
+    row: { rowId, moduleName: rowId, enabled: true },
+  })
+  const scope = () => settingsScope<Config>({ status: 'ready', value: { storageScope: 'global' }, base: {}, user: {}, revision: 0, writable: true, mode: 'host' })
+
+  it('moves the state, tags and switch into the title row DSH declares, switch last', async () => {
+    const seat = new MnemonRowHeadSeat()
+    const { applied, connection } = fixture([threeTier, source('runtime'), source('documents')])
+    render(<>
+      <div data-testid="title"><h3>Runtime Memory</h3><MnemonRowHead seat={seat} subject={rowSubject('mnemon-source-runtime')} /></div>
+      <MnemonSettingsCard scope={scope()} connection={connection} component="dsh-mnemon-source-runtime" rowHead={seat} t={translateEn} language="en" />
+    </>)
+
+    const title = screen.getByTestId('title')
+    await waitFor(() => expect(within(title).getByText('Running')).toBeTruthy())
+    expect(within(title).getByText('Shipped')).toBeTruthy()
+    const toggle = within(title).getByRole('switch', { name: 'Runtime Memory' })
+    expect(title.lastElementChild!.contains(toggle)).toBe(true)
+    expect(screen.getAllByText('Running')).toHaveLength(1)
+    expect(screen.getAllByRole('switch', { name: 'Runtime Memory' })).toHaveLength(1)
+    // The switch in DSH's title row is the page's own control.
+    fireEvent.click(toggle)
+    await waitFor(() => expect(applied).toHaveLength(1))
+    expect(applied[0]!.entries['mnemon-source-runtime']).toEqual({ enabled: false, config: {} })
+  })
+
+  it('keeps the head on the page itself where DSH declares no head slots or the row is another bundle\'s', async () => {
+    const seat = new MnemonRowHeadSeat()
+    const { connection } = fixture([threeTier, source('runtime'), source('documents')])
+    render(<>
+      <div data-testid="title"><MnemonRowHead seat={seat} subject={rowSubject('mnemon-source-runtime', 'acme-memory')} /></div>
+      <MnemonSettingsCard scope={scope()} connection={connection} component="dsh-mnemon-source-runtime" rowHead={seat} t={translateEn} language="en" />
+    </>)
+
+    expect(await screen.findByRole('switch', { name: 'Runtime Memory' })).toBeTruthy()
+    expect(screen.getByTestId('title').textContent).toBe('')
+    expect(screen.getAllByText('Running')).toHaveLength(1)
   })
 })

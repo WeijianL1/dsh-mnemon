@@ -10,14 +10,15 @@ const { mountBetterSidebar } = vi.hoisted(() => ({
 vi.mock('../src/client/better-sidebar.tsx', () => ({ mountBetterSidebarTab: mountBetterSidebar }))
 
 import { apply, inject } from '../src/client/index.ts'
-import { en, zh } from '../src/client/locales.ts'
+import { mnemonLocales, type MnemonKey, type MnemonLocaleId, zh } from '../src/client/locales.ts'
 import type { MnemonActionSeat } from '../src/client/action-seat.ts'
 import { MnemonPluginActions } from '../src/client/MnemonPluginActions.tsx'
+import { MnemonComponentListSeat } from '../src/client/component-list-seat.ts'
 import { MnemonComponentRowHost, MnemonSettingsHost } from '../src/client/MnemonSettingsHost.tsx'
 import { MnemonSettingsScope } from '../src/client/settings.ts'
 import { MnemonBuiltinWorkspaceHost } from '../src/client/workspace-mount.tsx'
 import type { Config } from '../src/host/protocol.ts'
-import { STARTER_COMPONENT_ROWS } from '../src/client/starter-rows.ts'
+import { STARTER_COMPONENT_ROWS } from '../src/host/starter-components.ts'
 
 const disposers: Array<() => void> = []
 afterEach(() => {
@@ -28,7 +29,8 @@ afterEach(() => {
 function workspaceContext(initialValue: Record<string, unknown>, load: () => Promise<Record<string, unknown>> = async () => initialValue) {
   let value = initialValue
   let revision = 0
-  let active: 'zh' | 'en' = 'zh'
+  let localeSnapshot: { active: MnemonLocaleId; locales: readonly never[]; revision: number } = { active: 'zh', locales: [], revision: 0 }
+  let localeDictionaries: Record<string, Record<MnemonKey, string>> = {}
   const slots: Record<string, unknown>[] = []
   const workspaceStops: ReturnType<typeof vi.fn>[] = []
   /** Scoped `ctx.inject` calls; a test provides a service by applying the matching callbacks. */
@@ -49,9 +51,12 @@ function workspaceContext(initialValue: Record<string, unknown>, load: () => Pro
     inject: vi.fn((deps: string[], applyScoped: (inner: Record<string, unknown>) => void) => { injected.push({ deps, apply: applyScoped }) }),
     layout: { selectPanel: vi.fn() },
     locale: {
-      register: vi.fn(() => () => {}),
-      bind: vi.fn(() => (key: keyof typeof zh) => (active === 'zh' ? zh : en)[key]),
-      getSnapshot: vi.fn(() => ({ active, locales: [], revision: 0 })),
+      register: vi.fn((_namespace: string, dictionaries: Record<string, Record<MnemonKey, string>>) => {
+        localeDictionaries = dictionaries
+        return () => { localeDictionaries = {} }
+      }),
+      bind: vi.fn(() => (key: MnemonKey) => localeDictionaries[localeSnapshot.active === 'zh' ? 'zh' : 'en']?.[key] ?? key),
+      getSnapshot: vi.fn(() => localeSnapshot),
       subscribe: vi.fn(() => () => {}),
     },
     slots: {
@@ -72,10 +77,23 @@ function workspaceContext(initialValue: Record<string, unknown>, load: () => Pro
   const provide = (name: string, service: unknown): void => {
     for (const entry of injected) if (entry.deps.includes(name)) entry.apply({ [name]: service, effect: context.effect })
   }
-  return { context, slots, scope, settingsEntry, workspaceStops, provide, setLocale: (locale: 'zh' | 'en') => { active = locale } }
+  const setLocale = (active: MnemonLocaleId): void => {
+    localeSnapshot = { ...localeSnapshot, active, revision: localeSnapshot.revision + 1 }
+  }
+  return { context, slots, scope, settingsEntry, workspaceStops, provide, setLocale }
 }
 
 describe('Mnemon Web client composition', () => {
+  it('registers the retirement presentation only when the conversation service is present', () => {
+    const { provide } = workspaceContext({})
+    provide('uiConversation', {}) // Older Hosts can lack the event registry.
+    const register = vi.fn(() => () => {})
+    provide('uiConversation', { events: { register } })
+    expect(register).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'dsh-mnemon/retired-memory-snapshot', target: 'chat',
+    }))
+  })
+
   it('releases an acquired shell slot when a later Sidebar mount step throws', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     mountBetterSidebar.mockImplementationOnce(() => { throw new Error('broken Sidebar integration') })
@@ -92,7 +110,7 @@ describe('Mnemon Web client composition', () => {
   it('keeps a locale-bound Sidebar with Source child-render authority and conversation actions', async () => {
     const { context, slots, scope, settingsEntry, setLocale } = workspaceContext({})
     expect(inject).toEqual(['slots', 'sessions', 'workspaces', 'uiSession', 'connection', 'locale', 'layout'])
-    expect(context.locale.register).toHaveBeenCalledWith('mnemon', { zh, en })
+    expect(context.locale.register).toHaveBeenCalledWith('mnemon', { en: mnemonLocales.en, zh })
     await vi.waitFor(() => expect(slots).toEqual(expect.arrayContaining([
       expect.objectContaining({ name: 'shell.overlay', id: 'mnemon', children: { 'mnemon.source.page': { kind: 'list', scope: 'root' }, 'mnemon.component.status': { kind: 'keyed', scope: 'root' } } }),
       expect.objectContaining({ name: 'conversation.chat.assistant-actions', id: 'mnemon-save' }),
@@ -103,10 +121,12 @@ describe('Mnemon Web client composition', () => {
     expect((save.inject as (id: string) => { settingsScope: unknown })('session-1').settingsScope).toBe(scope)
     setLocale('en')
     expect(props.t('config.storageTitle')).toBe('Storage')
+    setLocale('ja')
+    expect(props.t('config.storageTitle')).toBe(mnemonLocales.ja['config.storageTitle'])
     expect(slots.some(options => options.name === 'conversation.view')).toBe(false)
   })
 
-  it('edits the whole configuration on the dsh-mnemon page under Plugins, not in Settings', () => {
+  it('edits the whole configuration on the DSH Mnemon page under Plugins, not in Settings', () => {
     const { context, slots, scope } = workspaceContext({})
     expect(slots.some(options => options.name === 'settings.section')).toBe(false)
     const entry = slots.find(options => options.name === 'plugins.bundle.config')!
@@ -119,6 +139,8 @@ describe('Mnemon Web client composition', () => {
     expect(props.interactionScope).toBeInstanceOf(MnemonSettingsScope)
     expect(props.interactionScope).not.toBe(scope)
     expect(props.t('config.strategyTitle')).toBe('主策略')
+    // A shell that draws this page outside DSH's slot renderer passes no renderSlot (#340).
+    expect(props.renderContributed).toBeTypeOf('function')
     // Each component row DSH lists under the bundle opens that component's page, with the same services.
     const rows = slots.filter(options => options.name === 'plugins.row.config')
     expect(rows.map(row => row.key)).toEqual(STARTER_COMPONENT_ROWS.map(({ rowId }) => `dsh-mnemon#${rowId}`))
@@ -139,8 +161,13 @@ describe('Mnemon Web client composition', () => {
     const action = slots.find(options => options.name === 'plugins.detail.actions')!
     expect(action).toMatchObject({ id: 'dsh-mnemon/open-workspace', locale: 'mnemon' })
     expect(context.slots.register).toHaveBeenCalledWith(action, MnemonPluginActions)
-    const workspace = (action.inject as () => { workspace: MnemonActionSeat })().workspace
+    const injected = (action.inject as () => { workspace: MnemonActionSeat; componentList: unknown })()
+    const workspace = injected.workspace
     expect(workspace.getSnapshot()).toBeTypeOf('function')
+    // The page's head reports DSH's rows to the configuration that the bundle slot renders.
+    const bundleConfig = slots.find(options => options.name === 'plugins.bundle.config')!
+    expect(injected.componentList).toBeInstanceOf(MnemonComponentListSeat)
+    expect((bundleConfig.inject as () => { componentList: unknown })().componentList).toBe(injected.componentList)
 
     const shell = slots.find(options => options.name === 'shell.overlay')!
     const configuration = (shell.inject as () => { configuration: MnemonActionSeat })().configuration
@@ -173,9 +200,10 @@ describe('Mnemon Web client composition', () => {
     expect(reads()).toBe(before)
     revision = 7
     for (const listener of listeners) listener()
-    await vi.waitFor(() => expect(reads()).toBe(before + 2))
+    await vi.waitFor(() => expect(reads()).toBe(before + 3))
     expect(context.connection.rpc.call).toHaveBeenCalledWith('/dsh-mnemon-settings', 'get', { namespace: 'mnemon' }, expect.anything())
     expect(context.connection.rpc.call).toHaveBeenCalledWith('/dsh-mnemon-settings', 'get', { namespace: 'mnemon-ui' }, expect.anything())
+    expect(context.connection.rpc.call).toHaveBeenCalledWith('/dsh-mnemon-settings', 'get', { namespace: 'mnemon-skills' }, expect.anything())
   })
 
   it.each([undefined, 'sidebar'])('keeps one complete Sidebar for displayMode=%s with live visibility', async displayMode => {
@@ -254,10 +282,34 @@ describe('Mnemon Web client composition', () => {
     expect(slots.some(options => options.name === 'conversation.view')).toBe(true)
   })
 
-  it('keeps the default Sidebar available when settings cannot be loaded', async () => {
+  it('keeps the default Sidebar available when settings cannot be loaded', { timeout: 20_000 }, async () => {
     const { slots, scope, workspaceStops } = workspaceContext({}, async () => { throw new Error('offline') })
-    await vi.waitFor(() => expect(scope.getSnapshot().status).toBe('unavailable'))
+    await vi.waitFor(() => expect(scope.getSnapshot().status).toBe('unavailable'), { timeout: 10_000 })
     expect(workspaceStops).toHaveLength(1)
     expect(slots.some(options => options.name === 'shell.overlay')).toBe(true)
+  })
+
+  it('recovers from a transient settings failure without a reload', async () => {
+    let attempts = 0
+    const { scope } = workspaceContext({}, async () => {
+      attempts += 1
+      if (attempts === 1) throw new Error('offline')
+      return { tabEnabled: true }
+    })
+    await vi.waitFor(() => expect(scope.getSnapshot().status).toBe('ready'), { timeout: 10_000 })
+    expect(attempts).toBeGreaterThan(1)
+    expect(scope.getSnapshot().value).toEqual({ tabEnabled: true })
+  })
+
+  it('offers retry so a page can read again after settling unavailable', { timeout: 20_000 }, async () => {
+    let offline = true
+    const { scope } = workspaceContext({}, async () => {
+      if (offline) throw new Error('offline')
+      return { tabEnabled: true }
+    })
+    await vi.waitFor(() => expect(scope.getSnapshot().status).toBe('unavailable'), { timeout: 10_000 })
+    offline = false
+    await scope.retry?.()
+    expect(scope.getSnapshot().status).toBe('ready')
   })
 })

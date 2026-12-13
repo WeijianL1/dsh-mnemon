@@ -1,12 +1,19 @@
 // @vitest-environment jsdom
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MemoryCompositionRunner } from 'dsh-mnemon/testing'
-import { MemorySourcePageFrame, translateEn as t } from 'dsh-mnemon/client'
+import { MemorySourcePageFrame, translateEn } from 'dsh-mnemon/client'
+import copy from '../presentation/locales.json' with { type: 'json' }
 import { strategy } from './fixture.ts'
+
+function t(key: string, params: Record<string, unknown> = {}): string {
+  const own = (copy.en as Record<string, string>)[key]
+  const text = own ?? translateEn(key as Parameters<typeof translateEn>[0], params)
+  return own === undefined ? text : text.replace(/\{(\w+)\}/g, (match, name: string) => name in params ? String(params[name]) : match)
+}
 
 // Load the installed Core's actual DSH browser artifact; no repository source alias.
 vi.mock('dsh-mnemon/client', async () => {
@@ -40,7 +47,7 @@ describe('independent Runtime Source client', () => {
       })),
     }
     Object.freeze(snapshot.entries)
-    const client = { runtimeMemory: async () => snapshot, mutateRuntimeMemory: vi.fn() }
+    const client = { runtimeMemory: async () => snapshot, pinRuntimeMemory: vi.fn(), mutateRuntimeMemory: vi.fn() }
     const page = (writable: boolean) => <MemorySourcePageFrame locale="en"><RuntimePage client={client} revision={0} writeEnabled={writable} onMutate={() => {}} /></MemorySourcePageFrame>
     const view = render(page(false))
     const listElement = await screen.findByLabelText(t('runtime.entriesAria'))
@@ -48,6 +55,7 @@ describe('independent Runtime Source client', () => {
     const contents = () => Array.from(listElement.querySelectorAll('article > p'), item => item.textContent)
     await waitFor(() => expect(contents()).toEqual([12, 11, 10, 9, 8, 7, 6, 5, 4, 3].map(day => `Entry ${day}`)))
     expect(list.queryByText(t('runtime.editAction'))).toBeNull()
+    expect(listElement.querySelectorAll('article footer')).toHaveLength(0)
     fireEvent.click(list.getByText(t('common.showMore', { count: 2 })))
     expect(contents().slice(-2)).toEqual(['Entry 2 edited', 'Entry 1'])
     expect(Array.from(listElement.querySelectorAll('article time')).at(-2)?.getAttribute('datetime')).toBe('2026-08-02T08:00:00.000Z')
@@ -57,6 +65,7 @@ describe('independent Runtime Source client', () => {
     expect(contents()).toEqual(['Entry 12', 'Entry 10'])
     view.rerender(page(true))
     expect(list.getAllByText(t('runtime.editAction'))).toHaveLength(2)
+    expect(listElement.querySelectorAll('article footer')).toHaveLength(2)
     expect(client.mutateRuntimeMemory).not.toHaveBeenCalled()
   })
 
@@ -74,7 +83,7 @@ describe('independent Runtime Source client', () => {
       entries,
     } as RuntimeMemorySnapshot
     const reveal = vi.fn()
-    render(<MemorySourcePageFrame locale="en"><RuntimePage client={{ runtimeMemory: async () => snapshot, mutateRuntimeMemory: vi.fn() }} revision={0} writeEnabled={false} focusText="Checkout p75 LCP is 2.4 s after…" onRevealElement={reveal} onMutate={() => {}} /></MemorySourcePageFrame>)
+    render(<MemorySourcePageFrame locale="en"><RuntimePage client={{ runtimeMemory: async () => snapshot, pinRuntimeMemory: vi.fn(), mutateRuntimeMemory: vi.fn() }} revision={0} writeEnabled={false} focusText="Checkout p75 LCP is 2.4 s after…" onRevealElement={reveal} onMutate={() => {}} /></MemorySourcePageFrame>)
     await waitFor(() => expect(reveal).toHaveBeenCalledTimes(1))
     const focused = document.querySelectorAll('article[data-focused]')
     expect(focused).toHaveLength(1)
@@ -99,6 +108,16 @@ describe('independent Runtime Source client', () => {
       fireEvent.click(screen.getByRole('button', { name: t('runtime.addAction') }))
       expect(await screen.findByText('Source-owned runtime entry')).not.toBeNull()
       expect((await work.read('snapshot')).value).toMatchObject({ entries: [expect.objectContaining({ content: 'Source-owned runtime entry' })] })
+      fireEvent.click(screen.getByRole('button', { name: 'Pin' }))
+      await screen.findByRole('button', { name: 'Unpin' })
+      expect((await work.read('snapshot')).value).toMatchObject({ entries: [expect.objectContaining({ pinned: true })] })
+      expect(screen.getByText(/Pinned: 1 entries/)).not.toBeNull()
+      view.rerender(<RuntimeSourcePage {...base} writable={false} sourceInstanceKey="source:work" management={work} />)
+      expect(screen.queryByRole('button', { name: 'Unpin' })).toBeNull()
+      view.rerender(<RuntimeSourcePage {...base} sourceInstanceKey="source:work" management={work} />)
+      fireEvent.click(screen.getByRole('button', { name: 'Unpin' }))
+      await screen.findByRole('button', { name: 'Pin' })
+      expect((await work.read('snapshot')).value).toMatchObject({ entries: [expect.objectContaining({ pinned: false })] })
       view.rerender(<RuntimeSourcePage {...base} sourceInstanceKey="source:personal" management={personal} />)
       await waitFor(() => expect(screen.queryByText('Source-owned runtime entry')).toBeNull())
       expect((await personal.read('snapshot')).value).toMatchObject({ entries: [] })
@@ -168,6 +187,46 @@ describe('independent Runtime Source client', () => {
     } finally { cleanup(); await runner.dispose(); rmSync(directory, { recursive: true, force: true }) }
   })
 
+  it('pins, edits and removes the selected scope when text and creation time match', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'mnemon-runtime-scoped-client-'))
+    const runner = new MemoryCompositionRunner()
+    try {
+      const runtime = join(directory, 'runtime')
+      mkdirSync(runtime)
+      const time = '2026-11-01T00:00:00.000Z'
+      const entry = { content: 'Review the release notes.', target: 'memory', importance: 'normal', created_at: time, updated_at: time }
+      writeFileSync(join(runtime, 'memories.json'), JSON.stringify({ version: 1, entries: [entry, { ...entry, branches: ['feature/docs'] }, { ...entry, branches: ['release'] }] }))
+      await runner.mount(strategy, { instanceId: 'strategy' })
+      await runner.mount(plugin, { instanceId: 'work', config: { dataDir: directory } })
+      const management = await runner.managementClient('source:work')
+      const readEntries = async () => ((await management.read('snapshot')).value as unknown as RuntimeMemorySnapshot).entries
+      render(<RuntimeSourcePage sourceTypeId="runtime" sourceInstanceKey="source:work" sourceInstances={[]} locale="en" writable management={management} />)
+
+      const docsRow = within((await screen.findByText('feature/docs')).closest('article')!)
+      fireEvent.click(docsRow.getByRole('button', { name: t('runtime.pin') }))
+      await docsRow.findByRole('button', { name: t('runtime.unpin') })
+      expect((await readEntries()).filter(item => item.pinned).map(item => item.branches)).toEqual([['feature/docs']])
+
+      const releaseRow = within(screen.getByText('release').closest('article')!)
+      fireEvent.click(releaseRow.getByRole('button', { name: t('runtime.editAction') }))
+      expect(screen.getByRole('textbox', { name: t('runtime.branches') })).toHaveProperty('value', 'release')
+      fireEvent.change(screen.getByRole('textbox', { name: t('runtime.editContent') }), { target: { value: 'Publish the release notes.' } })
+      fireEvent.click(screen.getByRole('button', { name: t('runtime.saveEdit') }))
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+      expect((await readEntries()).find(item => item.branches?.includes('release'))?.content).toBe('Publish the release notes.')
+
+      fireEvent.click(within(screen.getByText('feature/docs').closest('article')!).getByRole('button', { name: t('runtime.removeAction') }))
+      const confirmation = within(screen.getByRole('dialog'))
+      expect(confirmation.getByText('feature/docs')).toBeDefined()
+      fireEvent.click(confirmation.getByRole('button', { name: t('runtime.removeAction') }))
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+      expect(await readEntries()).toEqual([
+        entry,
+        expect.objectContaining({ content: 'Publish the release notes.', branches: ['release'] }),
+      ])
+    } finally { cleanup(); await runner.dispose(); rmSync(directory, { recursive: true, force: true }) }
+  })
+
   it('owns one complete, disposable page contribution', () => {
     const entries = new Map<string, unknown>()
     const release = installRuntimeMemoryUI({ slots: {
@@ -178,5 +237,49 @@ describe('independent Runtime Source client', () => {
     expect(entries.get('runtime/entries')).toEqual(expect.any(Function))
     release()
     expect(entries.size).toBe(0)
+  })
+
+  it('adopts pin snapshots without redundant reads, suppresses refreshKey echoes, and refreshes on sessionId changes', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'mnemon-runtime-perf-'))
+    const runner = new MemoryCompositionRunner()
+    try {
+      await runner.mount(strategy, { instanceId: 'strategy' })
+      await runner.mount(plugin, { instanceId: 'work', config: { dataDir: directory } })
+      const management = await runner.managementClient('source:work')
+      const readSpy = vi.spyOn(management, 'read')
+
+      let refreshKey = 0
+      const baseProps = {
+        sourceTypeId: 'runtime',
+        sourceInstanceKey: 'source:work',
+        sourceInstances: [],
+        locale: 'en',
+        writable: true,
+        management,
+      }
+      let view!: ReturnType<typeof render>
+      const onRefresh = () => {
+        refreshKey += 1
+        view.rerender(<RuntimeSourcePage {...baseProps} refreshKey={refreshKey} sessionId="session-a" onRefresh={onRefresh} />)
+      }
+      view = render(<RuntimeSourcePage {...baseProps} refreshKey={refreshKey} sessionId="session-a" onRefresh={onRefresh} />)
+      await screen.findByRole('button', { name: t('runtime.addButton') })
+      const snapshotReads = () => readSpy.mock.calls.filter(([operation]) => operation === 'snapshot').length
+      expect(snapshotReads()).toBe(1)
+
+      fireEvent.click(screen.getByRole('button', { name: t('runtime.addButton') }))
+      fireEvent.change(await screen.findByRole('textbox', { name: t('runtime.content') }), { target: { value: 'Single reload entry' } })
+      fireEvent.click(screen.getByRole('button', { name: t('runtime.addAction') }))
+      await screen.findByText('Single reload entry')
+      expect(snapshotReads()).toBe(2)
+
+      readSpy.mockClear()
+      fireEvent.click(screen.getByRole('button', { name: 'Pin' }))
+      await screen.findByRole('button', { name: 'Unpin' })
+      expect(snapshotReads()).toBe(0)
+
+      view.rerender(<RuntimeSourcePage {...baseProps} refreshKey={refreshKey} sessionId="session-b" onRefresh={onRefresh} />)
+      await waitFor(() => expect(snapshotReads()).toBe(1))
+    } finally { cleanup(); await runner.dispose(); rmSync(directory, { recursive: true, force: true }) }
   })
 })

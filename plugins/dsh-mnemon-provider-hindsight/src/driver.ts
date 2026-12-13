@@ -14,7 +14,15 @@ import type {
   SearchRequest,
 } from 'dsh-mnemon-source-memory-spaces/provider-sdk'
 import { HttpMemoryProvider, firstArray, jsonArray, jsonNumber, jsonObject, jsonString, type HttpProviderOptions } from 'dsh-mnemon-source-memory-spaces/provider-sdk'
-import { NORMALIZED_RELEVANCE_SCORE, type MemoryProviderAdapter, type ProviderBodyStatus as ProviderSpaceStatus, type ProviderMemorySpace, type ProviderSearchResult } from 'dsh-mnemon-source-memory-spaces/provider-sdk'
+import { type MemoryProviderAdapter, type ProviderBodyStatus as ProviderSpaceStatus, type ProviderMemorySpace, type ProviderSearchResult } from 'dsh-mnemon-source-memory-spaces/provider-sdk'
+
+function withoutTrailingNote(entry: string): string {
+  const trimmed = entry.trimEnd()
+  if (!trimmed.endsWith(')')) return entry.trim()
+  const close = trimmed.length - 1
+  const open = trimmed.indexOf('(', trimmed.lastIndexOf(')', close - 1) + 1)
+  return open < 0 || open >= close ? entry.trim() : trimmed.slice(0, open).trim()
+}
 
 function insight(value: unknown): Insight | undefined {
   const item = jsonObject(value)
@@ -28,7 +36,7 @@ function insight(value: unknown): Insight | undefined {
   const entities = Array.isArray(rawEntities)
     ? rawEntities.filter((entry): entry is string => typeof entry === 'string')
     : typeof rawEntities === 'string'
-      ? rawEntities.split(',').map(entry => entry.replace(/\s*\([^)]*\)\s*$/u, '').trim()).filter(Boolean)
+      ? rawEntities.split(',').map(withoutTrailingNote).filter(Boolean)
       : []
   const tags = jsonArray(item?.tags).filter((entry): entry is string => typeof entry === 'string')
   return {
@@ -49,7 +57,7 @@ function edgeType(value: unknown): EdgeType | undefined {
 
 export class HindsightProvider extends HttpMemoryProvider implements MemoryProviderAdapter {
   readonly id = 'hindsight' as const
-  readonly scoreSemantics = NORMALIZED_RELEVANCE_SCORE
+  readonly scoreSemantics = Object.freeze({ kind: 'provider-native' as const })
 
   constructor(memorySpaces: MemorySpaceAuthority, options: HttpProviderOptions = {}) {
     super(memorySpaces, { label: descriptor.label, ...options })
@@ -108,8 +116,6 @@ export class HindsightProvider extends HttpMemoryProvider implements MemoryProvi
           },
         }
       } catch {
-        // Older Hindsight deployments may expose recall and graph APIs without
-        // the newer statistics surfaces. Liveness remains sufficient there.
         return { healthy: true }
       }
     } catch (error) {
@@ -172,15 +178,37 @@ export class HindsightProvider extends HttpMemoryProvider implements MemoryProvi
 
   async related(body: MemorySpace, id: string, depth: number, _edge?: EdgeType, signal?: AbortSignal): Promise<Insight[]> {
     const graph = await this.graph(body, signal)
-    let frontier = new Set([id])
-    const visited = new Set([id])
-    for (let level = 0; level < depth; level += 1) {
-      const next = new Set<string>()
-      for (const edge of graph.edges) {
-        if (frontier.has(edge.sourceId) && !visited.has(edge.targetId)) next.add(edge.targetId)
-        if (frontier.has(edge.targetId) && !visited.has(edge.sourceId)) next.add(edge.sourceId)
+    if (depth <= 0 || graph.edges.length === 0) return []
+    const adjacency = new Map<string, string[]>()
+    for (const edge of graph.edges) {
+      const { sourceId, targetId } = edge
+      let fromNeighbors = adjacency.get(sourceId)
+      if (fromNeighbors === undefined) {
+        fromNeighbors = []
+        adjacency.set(sourceId, fromNeighbors)
       }
-      for (const value of next) visited.add(value)
+      fromNeighbors.push(targetId)
+      let toNeighbors = adjacency.get(targetId)
+      if (toNeighbors === undefined) {
+        toNeighbors = []
+        adjacency.set(targetId, toNeighbors)
+      }
+      toNeighbors.push(sourceId)
+    }
+    let frontier = [id]
+    const visited = new Set([id])
+    for (let level = 0; level < depth && frontier.length > 0; level += 1) {
+      const next: string[] = []
+      for (const current of frontier) {
+        const neighbors = adjacency.get(current)
+        if (neighbors === undefined) continue
+        for (const neighbor of neighbors) {
+          if (!visited.has(neighbor)) {
+            visited.add(neighbor)
+            next.push(neighbor)
+          }
+        }
+      }
       frontier = next
     }
     return graph.nodes.filter(node => node.id !== id && visited.has(node.id)).map(({ color: _color, ...node }) => node)

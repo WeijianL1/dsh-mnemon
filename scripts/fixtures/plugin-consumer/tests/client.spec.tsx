@@ -7,7 +7,10 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { loadMemoryClientArtifact, MemoryCompositionRunner } from 'dsh-mnemon/testing'
 import * as runtime from 'dsh-mnemon-source-runtime'
+import runtimeLocales from 'dsh-mnemon-source-runtime/presentation/locales.json' with { type: 'json' }
 import * as focus from '../lib/external-strategy.js'
+
+const runtimeEn = (key: keyof typeof runtimeLocales.en): string => runtimeLocales.en[key]
 
 const require = createRequire(import.meta.url)
 const dependencies = {
@@ -17,7 +20,7 @@ const dependencies = {
   '@deepseek-ai/dsh-client-ui-primitives': await vi.importActual('@deepseek-ai/dsh-client-ui-primitives'),
 }
 const core = loadMemoryClientArtifact<typeof import('dsh-mnemon/client')>(require.resolve('dsh-mnemon/client'), dependencies)
-const sourceDependencies = { ...dependencies, 'dsh-mnemon/client': core, 'markdown-to-jsx': require('markdown-to-jsx') }
+const sourceDependencies = { ...dependencies, 'dsh-mnemon/client': core }
 const runtimeClient = loadMemoryClientArtifact<typeof import('dsh-mnemon-source-runtime/client')>(require.resolve('dsh-mnemon-source-runtime/client'), sourceDependencies)
 const documentsClient = loadMemoryClientArtifact<typeof import('dsh-mnemon-source-documents/client')>(require.resolve('dsh-mnemon-source-documents/client'), sourceDependencies)
 const spacesClient = loadMemoryClientArtifact<typeof import('dsh-mnemon-source-memory-spaces/client')>(require.resolve('dsh-mnemon-source-memory-spaces/client'), sourceDependencies)
@@ -40,7 +43,7 @@ describe('compiled Source clients with compiled Core and no source aliases', () 
       await runner.mount(runtime, { instanceId: 'work', config: { dataDir: directory } })
       const management = await runner.managementClient('source:work')
       const view = render(<owned.RuntimeSourcePage sourceTypeId="runtime" sourceInstanceKey="source:work" sourceInstances={[]} locale="en" writable management={management} />)
-      expect(await screen.findByRole('heading', { name: core.translateEn('runtime.title') })).not.toBeNull()
+      expect(await screen.findByRole('heading', { name: runtimeEn('runtime.title') })).not.toBeNull()
       expect(view.container.querySelector('[class*="runtimeSummaryCard"]')).not.toBeNull()
       const style = document.querySelector('style[data-plugin-css="dsh-mnemon-source-runtime/presentation/page.module.css"]')
       expect(style?.textContent).toContain('runtimeSummaryCard')
@@ -73,13 +76,15 @@ describe('compiled Source clients with compiled Core and no source aliases', () 
       for (const id of ['work', 'personal']) await runner.mount(runtime, { instanceId: id, config: { dataDir: join(directory, id) } })
       const work = await runner.managementClient('source:work')
       const personal = await runner.managementClient('source:personal')
+      const pageClient = core.createMemorySourcePageClient(work)
+      expect(await pageClient.read('snapshot', null, { coalesce: true })).toMatchObject({ entries: [] })
       const base = { sourceTypeId: 'runtime', sourceInstances: [], locale: 'en', writable: true }
       const Page = runtimeClient.RuntimeSourcePage
       const view = render(<Page {...base} sourceInstanceKey="source:work" management={work} />)
-      fireEvent.click(await screen.findByRole('button', { name: core.translateEn('runtime.addButton') }))
-      const textarea = await screen.findByRole('textbox', { name: core.translateEn('runtime.content') })
+      fireEvent.click(await screen.findByRole('button', { name: runtimeEn('runtime.addButton') }))
+      const textarea = await screen.findByRole('textbox', { name: runtimeEn('runtime.content') })
       fireEvent.change(textarea, { target: { value: 'compiled UI sentinel' } })
-      fireEvent.click(screen.getByRole('button', { name: core.translateEn('runtime.addAction') }))
+      fireEvent.click(screen.getByRole('button', { name: runtimeEn('runtime.addAction') }))
       expect(await screen.findByText('compiled UI sentinel')).not.toBeNull()
       expect((await work.read('snapshot')).value).toMatchObject({ entries: [expect.objectContaining({ content: 'compiled UI sentinel' })] })
       view.rerender(<Page {...base} sourceInstanceKey="source:personal" management={personal} />)

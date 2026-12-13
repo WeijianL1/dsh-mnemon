@@ -1,9 +1,9 @@
-# Keep default credential scanning; permit one exact public artifact-hash line.
+# Full-history scans still cover the now-deleted upstream verification report.
 [extend]
 useDefault = true
 
 [[allowlists]]
-description = "SHA-256 of the public OpenViking verification report"
+description = "SHA-256 of the public OpenViking verification report in earlier releases"
 condition = "AND"
 paths = ['^docs/pr-assets/issue-233-openviking-20260916/verification\.json$']
 regexTarget = "line"

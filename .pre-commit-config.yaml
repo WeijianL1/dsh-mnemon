@@ -7,7 +7,7 @@ repos:
       - id: check-added-large-files
         args: [--maxkb=1024]
         # Public upstream media/evidence is pinned and separately hash-checked.
-        exclude: '^(docs/assets/webui\-v0\.5\.19/en/plugins\.gif|docs/assets/webui\-v0\.5\.19/en/save\.gif|docs/assets/webui\-v0\.5\.4/en/demo\.mp4|docs/assets/webui\-v0\.5\.4/zh\-CN/demo\.mp4|docs/pr\-assets/issue\-259\-windows\-git\-console/windows\-evidence\.tar\.gz)$'
+        exclude: '^(docs/assets/webui/en/memory\.gif|docs/assets/webui/en/plugins\.gif|docs/assets/webui/en/save\.gif|docs/assets/webui/zh\-CN/memory\.gif|docs/assets/webui/zh\-CN/plugins\.gif|docs/assets/webui/zh\-CN/save\.gif)$'
   - repo: local
     hooks:
       - id: upstream-assets

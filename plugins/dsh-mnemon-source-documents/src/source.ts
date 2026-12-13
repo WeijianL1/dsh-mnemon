@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { MemoryEvidenceItem, MemoryJsonValue, MemoryReadGrant, MemorySourceDefinition } from 'dsh-mnemon/contracts'
 import { COMPOSABLE_MEMORY_API_VERSION } from 'dsh-mnemon/contracts'
 import { defineMemorySource, createMemoryMutationReceipt as receipt, memoryInputRecord as record, memoryInputStringArray as stringArray, memoryInputText as text, truncateMemoryText as truncate } from 'dsh-mnemon/extension-sdk'
@@ -8,8 +8,8 @@ import { documentsSourceConfig, type Config } from './config.ts'
 import { documentEvidence } from './evidence.ts'
 
 function workspace(scope: { workspaceId?: string }): string | undefined {
-  const value = scope.workspaceId?.trim()
-  return value === undefined || value === '' ? undefined : value
+  const value = scope.workspaceId
+  return value === undefined || value.trim() === '' ? undefined : value
 }
 
 function grantIds(grant: MemoryReadGrant, includeArchived = false): string[] {
@@ -25,38 +25,45 @@ const CREATE_PROPERTIES = {
 
 function documentCreation(value: MemoryJsonValue): DocumentMutation {
   const input = record(value, 'Documents create')
-  // Enforce the narrower capability at the Source boundary as well as in its schema.
   for (const key of Object.keys(input)) {
     if (!Object.hasOwn(CREATE_PROPERTIES, key)) throw new Error('unsupported Documents create field: ' + key)
   }
   return documentMutation({ ...input, action: 'create' })
 }
 
-function documentMutation(value: MemoryJsonValue, allowedIds?: readonly string[]): DocumentMutation {
+function documentMutation(value: MemoryJsonValue, allowedIds?: ReadonlySet<string>): DocumentMutation {
   const input = record(value, 'Documents mutation')
   const action = text(input.action, 'action', 20)!
   let mutation: DocumentMutation
   if (action === 'create') {
+    const description = text(input.description, 'description', 600, false)
     mutation = {
       action,
       title: text(input.title, 'title', 160)!,
       content: text(input.content, 'content', 1_000_000)!,
-      ...(text(input.description, 'description', 600, false) === undefined ? {} : { description: text(input.description, 'description', 600, false)! }),
+      ...(description === undefined ? {} : { description }),
       ...(input.sourcePaths === undefined ? {} : { sourcePaths: stringArray(input.sourcePaths, 'sourcePaths') ?? [] }),
       ...(input.sessionIds === undefined ? {} : { sessionIds: stringArray(input.sessionIds, 'sessionIds', 20) ?? [] }),
     }
   } else if (action === 'update') {
     const id = text(input.id, 'id', 300)!
-    if (allowedIds !== undefined && !allowedIds.includes(id)) throw new Error('Documents update target is outside this View ReadGrant')
+    if (allowedIds !== undefined && !allowedIds.has(id)) throw new Error('Documents update target is outside this View ReadGrant')
+    const title = text(input.title, 'title', 160, false)
+    const description = text(input.description, 'description', 600, false)
+    const content = text(input.content, 'content', 1_000_000, false)
     mutation = {
       action,
       id,
-      ...(text(input.title, 'title', 160, false) === undefined ? {} : { title: text(input.title, 'title', 160, false)! }),
-      ...(text(input.description, 'description', 600, false) === undefined ? {} : { description: text(input.description, 'description', 600, false)! }),
-      ...(text(input.content, 'content', 1_000_000, false) === undefined ? {} : { content: text(input.content, 'content', 1_000_000, false)! }),
+      ...(title === undefined ? {} : { title }),
+      ...(description === undefined ? {} : { description }),
+      ...(content === undefined ? {} : { content }),
       ...(input.sourcePaths === undefined ? {} : { sourcePaths: stringArray(input.sourcePaths, 'sourcePaths') ?? [] }),
       ...(input.sessionIds === undefined ? {} : { sessionIds: stringArray(input.sessionIds, 'sessionIds', 20) ?? [] }),
     }
+  } else if (action === 'delete') {
+    const id = text(input.id, 'id', 300)!
+    if (allowedIds !== undefined && !allowedIds.has(id)) throw new Error('Documents delete target is outside this View ReadGrant')
+    mutation = { action, id, ...(input.fileRevision === undefined ? {} : { fileRevision: text(input.fileRevision, 'fileRevision', 100)! }) }
   } else {
     throw new Error(`unsupported Documents action: ${action}`)
   }
@@ -90,15 +97,16 @@ export function createDocumentsMemorySource(config: Config = {}): MemorySourceDe
     }],
     actions: [{
       id: 'manage',
-      description: 'Create a project Document or update a Document pinned into this View.',
+      description: 'Create a project Document, update one pinned into this View or created in this execution, or permanently delete a pinned active/archived managed copy after explicit user confirmation. Delete requires confirmed: true, expectedRevision from the latest Documents search metadata.indexRevision, and fileRevision from the target item provenance (or management document read). It does not archive or change project originals.',
       capability: 'write',
       inputSchema: {
         type: 'object',
         required: ['action'],
         additionalProperties: false,
         properties: {
-          action: { type: 'string', enum: ['create', 'update'] },
+          action: { type: 'string', enum: ['create', 'update', 'delete'] },
           id: { type: 'string' }, ...CREATE_PROPERTIES,
+          confirmed: { type: 'boolean' }, expectedRevision: { type: 'string' }, fileRevision: { type: 'string' },
         },
       },
     }, {
@@ -118,8 +126,9 @@ export function createDocumentsMemorySource(config: Config = {}): MemorySourceDe
   create(context) {
     const effective = documentsSourceConfig({ ...context.configuration, ...configured }, context.sourceInstanceKey)
     const documents = new DocumentManager(effective.limitBytes, undefined, () => effective.dataDir)
-    const snapshot = (workspaceId: string | undefined) => workspaceId === undefined ? undefined : documents.forWorkspace(workspaceId).catalog()
-    const prepared = new WeakMap<object, NonNullable<ReturnType<typeof snapshot>>>()
+    const snapshot = (workspaceId: string, indexExcerpts = false) => documents.forWorkspace(workspaceId).catalog(indexExcerpts)
+    const prepared = new WeakMap<object, ReturnType<typeof snapshot>>()
+    const created = new WeakMap<object, Set<string>>()
     return {
       facts(request) {
         const root = workspace(request.scope)
@@ -127,11 +136,16 @@ export function createDocumentsMemorySource(config: Config = {}): MemorySourceDe
           sourceInstanceKey: context.sourceInstanceKey, sourceTypeId: 'documents', role: 'narrative', availability: 'unavailable',
           revision: 'unavailable:no-workspace', capabilities: ['status'], routeIds: [], actionIds: [], hints: { reason: 'no-workspace' },
         }
+        const controller = documents.findWorkspace(root)
+        if (controller === undefined) return {
+          sourceInstanceKey: context.sourceInstanceKey, sourceTypeId: 'documents', role: 'narrative', availability: 'unavailable',
+          revision: 'unavailable:workspace-unavailable', capabilities: ['status'], routeIds: [], actionIds: [], hints: { reason: 'workspace-unavailable' },
+        }
         if (request.scenario.startsWith('management.') && request.scenario !== 'management.catalog') return {
           sourceInstanceKey: context.sourceInstanceKey, sourceTypeId: 'documents', role: 'narrative', availability: 'ready',
-          revision: documents.forWorkspace(root).revision(), capabilities: ['status', 'project', 'search', 'read', 'write'], routeIds: ['search'], actionIds: ['manage', 'create'],
+          revision: controller.revision(), capabilities: ['status', 'project', 'search', 'read', 'write'], routeIds: ['search'], actionIds: ['manage', 'create'],
         }
-        const current = snapshot(root)!
+        const current = controller.catalog(effective.bm25IndexPush && request.scenario === 'agent.root-turn')
         prepared.set(request.scope, current)
         const active = current.documents.filter(document => document.status === 'active' && document.healthy)
         return {
@@ -143,7 +157,8 @@ export function createDocumentsMemorySource(config: Config = {}): MemorySourceDe
       project(request) {
         const root = workspace(request.scope)
         if (root === undefined) return { fragments: [] }
-        const current = prepared.get(request.scope) ?? snapshot(root)!
+        const indexPush = request.includeProjection && effective.bm25IndexPush
+        const current = prepared.get(request.scope) ?? snapshot(root, indexPush)
         prepared.delete(request.scope)
         if (current.revision !== request.expectedRevision) throw new Error('Documents projection revision changed during composition')
         const active = current.documents.filter(document => document.status === 'active' && document.healthy).sort((a, b) => a.id.localeCompare(b.id))
@@ -152,7 +167,17 @@ export function createDocumentsMemorySource(config: Config = {}): MemorySourceDe
           sourceInstanceKey: context.sourceInstanceKey,
           schema: 'dsh-mnemon.documents/v1',
           value: { workspaceRoot: root, documentIds: active.map(document => document.id),
-            archivedDocumentIds: current.documents.filter(document => document.status === 'archived' && document.healthy).map(document => document.id).sort() },
+            archivedDocumentIds: current.documents.filter(document => document.status === 'archived' && document.healthy).map(document => document.id).sort(),
+            ...(request.includeProjection && (effective.bm25Recall || indexPush) ? { bm25: {
+              scope: createHash('sha256').update(JSON.stringify(indexPush ? [effective.dataDir, root, true] : [effective.dataDir, root])).digest('hex'),
+              text: truncate('Project Documents can be searched by title or topic.', request.maxCharacters),
+              ...(indexPush ? { indexPush: true } : {}),
+              titles: active.map(document => {
+                const summary = indexPush ? truncate(document.description.trim() || document.excerpt, 240) : ''
+                return { id: document.id, title: document.title, ...(summary === '' ? {} : { summary }) }
+              }),
+            } } : {}),
+          },
           revision: current.revision,
           consistency: 'namespace-pinned-live-read',
         }
@@ -167,10 +192,11 @@ export function createDocumentsMemorySource(config: Config = {}): MemorySourceDe
           presentation: {
             visibleItems: active.length,
             totalItems: current.documents.length,
-            items: [...active]
-              .sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt) || left.id.localeCompare(right.id))
+            items: active
+              .map(document => ({ document, updatedAtMs: Date.parse(document.updatedAt) }))
+              .sort((left, right) => right.updatedAtMs - left.updatedAtMs || left.document.id.localeCompare(right.document.id))
               .slice(0, 24)
-              .map(document => ({
+              .map(({ document }) => ({
                 id: document.id,
                 title: truncate(document.title, 160),
                 ...((document.description || document.excerpt).trim() === '' ? {} : { excerpt: truncate(document.description || document.excerpt, 600) }),
@@ -188,10 +214,16 @@ export function createDocumentsMemorySource(config: Config = {}): MemorySourceDe
         const controller = documents.forWorkspace(root)
         const allowedIds = grantIds(request.grant, input.includeArchived === true)
         const result = await controller.search(query, { limit, allowedIds, includeArchived: input.includeArchived === true })
-        const suggestions = result.results.length === 0 && query !== '' ? controller.snapshot().documents
-          .filter(document => allowedIds.includes(document.id) && (input.includeArchived === true || document.status === 'active'))
-          .sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt))
-          .slice(0, Math.min(3, limit)) : []
+        let suggestions: ReturnType<typeof controller.snapshot>['documents'] = []
+        if (result.results.length === 0 && query !== '') {
+          const allowedSet = new Set(allowedIds)
+          suggestions = controller.snapshot().documents
+            .filter(document => allowedSet.has(document.id) && (input.includeArchived === true || document.status === 'active'))
+            .map(document => ({ document, updatedAtMs: Date.parse(document.updatedAt) }))
+            .sort((left, right) => right.updatedAtMs - left.updatedAtMs)
+            .slice(0, Math.min(3, limit))
+            .map(item => item.document)
+        }
         let remaining = request.route.maxCharacters ?? 16_000
         const items: MemoryEvidenceItem[] = []
         let truncated = result.total > limit
@@ -203,7 +235,8 @@ export function createDocumentsMemorySource(config: Config = {}): MemorySourceDe
           items.push({
             id: document.id, text: content, score: document.score, revision: String(document.revision),
             provenance: { kind: 'match', documentId: document.id, title: document.title, description: document.description,
-              status: document.status, relativePath: document.relativePath, sourcePaths: document.sourcePaths.slice(0, 8) },
+              status: document.status, relativePath: document.relativePath, sourcePaths: document.sourcePaths.slice(0, 8),
+              ...(document.fileRevision === undefined ? {} : { fileRevision: document.fileRevision }) },
           })
         }
         for (const document of suggestions) {
@@ -214,7 +247,7 @@ export function createDocumentsMemorySource(config: Config = {}): MemorySourceDe
             provenance: { kind: 'suggestion', documentId: document.id, title: document.title, description: document.description, status: document.status } })
         }
         return {
-          metadata: { query: result.query, includeArchived: result.includeArchived, total: result.total },
+          metadata: { query: result.query, includeArchived: result.includeArchived, total: result.total, indexRevision: controller.revision() },
           id: `evidence:${randomUUID()}`, viewId: request.view.id, routeId: request.route.id, sourceInstanceKey: context.sourceInstanceKey,
           observedAt: new Date().toISOString(), truncated, items,
         }
@@ -237,8 +270,9 @@ export function createDocumentsMemorySource(config: Config = {}): MemorySourceDe
             default: throw new Error('unsupported Documents management read operation: ' + request.operation)
           }
         } else {
-          if (!request.confirmed) throw new Error('Documents management mutation requires explicit confirmation')
+          if (request.confirmed !== true) throw new Error('Documents management mutation requires explicit confirmation')
           if (request.operation === 'mutate') value = await controller.mutate(documentMutation(request.input), request.expectedRevision)
+          else if (request.operation === 'delete') value = await controller.deleteDocument(text(input.id, 'id', 300)!, text(request.expectedRevision, 'expectedRevision', 100)!, text(input.fileRevision, 'fileRevision', 100)!)
           else if (request.operation === 'archive') {
             const document = controller.get(text(input.id, 'id', 300)!)
             const revision = input.documentRevision === undefined ? document.revision : input.documentRevision
@@ -257,10 +291,21 @@ export function createDocumentsMemorySource(config: Config = {}): MemorySourceDe
         const root = workspace(request.view.scope)
         if (root === undefined) throw new Error('Documents Action requires a workspace-scoped View')
         const grant = request.grant
+        const input = record(request.input, 'Documents Action')
+        const deleting = request.offer.sourceActionId === 'manage' && input.action === 'delete'
+        if (deleting && input.confirmed !== true) throw new Error('Documents deletion requires explicit user confirmation')
         const mutation = request.offer.sourceActionId === 'create'
           ? documentCreation(request.input)
-          : documentMutation(request.input, grant === undefined ? [] : grantIds(grant))
-        const result = await documents.forWorkspace(root).mutate(mutation)
+          : documentMutation(request.input, new Set(deleting
+            ? (grant === undefined ? [] : grantIds(grant, true))
+            : [...(grant === undefined ? [] : grantIds(grant)), ...(created.get(request.view) ?? [])]))
+        const expectedRevision = deleting ? text(input.expectedRevision, 'expectedRevision', 100)! : undefined
+        const result = await documents.forWorkspace(root).mutate(mutation, expectedRevision)
+        if (mutation.action === 'create') {
+          let ids = created.get(request.view)
+          if (ids === undefined) { ids = new Set(); created.set(request.view, ids) }
+          ids.add(result.document.id)
+        }
         return receipt(request.view.id, request.offer.id, context.sourceInstanceKey, result.snapshot.revision, result as unknown as MemoryJsonValue, 'committed')
       },
     }

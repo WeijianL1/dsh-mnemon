@@ -3,12 +3,6 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { NORMALIZED_RELEVANCE_SCORE, type MemorySpaceNativeRunner, type MemoryProviderAdapter, type JsonValue, type Insight, type MemoryBody as MemorySpace, type MemoryBodyStats as MemorySpaceStats, type MemoryGraphEdge, type MemoryGraphNode, type MemoryGraphSnapshot, type MemoryListRequest, type EdgeType, type RememberRequest, type SearchRequest, type ProviderBodyStatus as ProviderSpaceStatus, type ProviderSearchResult } from 'dsh-mnemon-source-memory-spaces/provider-sdk'
 
-/**
- * Output cap for the two whole-Store reads: the full readonly recall and the
- * HTML graph. Their size grows with the Store, not with a misbehaving command,
- * and a Store of about 1,000 insights already produces 3–9 MB (issue #320).
- * Every other command keeps the Source's 2 MiB default.
- */
 export const STORE_DUMP_MAX_OUTPUT_BYTES = 128 * 1024 * 1024
 
 function record(value: JsonValue | undefined): Record<string, JsonValue> | undefined {
@@ -33,9 +27,6 @@ function stringArray(value: JsonValue | undefined): string[] | undefined {
 function normalizeInsight(value: JsonValue): Insight | undefined {
   const item = record(value)
   if (item === undefined) return undefined
-  // Mnemon <=0.1.2 returns full recall rows as
-  // `{ insight: { id, content, ... }, score, intent, via, signals }`; newer
-  // builds default to a compact flat row. Accept both without version gates.
   const nested = record(item.insight)
   const core = nested ?? item
   const id = text(core.id)
@@ -81,7 +72,6 @@ function decodeJsString(value: string): string {
   return decoded
 }
 
-/** Parse the official Mnemon vis.js export without executing its HTML or loading its CDN script. */
 export function parseMemoryGraph(html: string, now = new Date()): MemoryGraphSnapshot {
   const nodes: MemoryGraphNode[] = []
   const edges: MemoryGraphEdge[] = []
@@ -116,8 +106,6 @@ function commaList(values: string[] | undefined, label: string, limit: number): 
   return normalized.length === 0 ? undefined : normalized.join(',')
 }
 
-
-/** Native CLI data plane owned and independently testable by this Provider. */
 export class MnemonNativeProvider implements MemoryProviderAdapter {
   readonly id = 'mnemon-native'
   readonly scoreSemantics = NORMALIZED_RELEVANCE_SCORE
@@ -166,8 +154,6 @@ export class MnemonNativeProvider implements MemoryProviderAdapter {
       this.runner.runText(['viz', '--format', 'html', '--output', '-'], {
         ...(signal === undefined ? {} : { signal }), store: body.id, maxOutputBytes: STORE_DUMP_MAX_OUTPUT_BYTES,
       }),
-      // Mnemon's HTML visualization omits tags and entities. A readonly recall
-      // supplies that metadata without incrementing access counters.
       this.allNativeInsights(body, signal, true),
     ])
     const snapshot = parseMemoryGraph(html)
@@ -204,21 +190,58 @@ export class MnemonNativeProvider implements MemoryProviderAdapter {
 
   async search(body: MemorySpace, request: SearchRequest, signal?: AbortSignal): Promise<ProviderSearchResult> {
     const mode = request.mode ?? 'smart'
+    const semantic = mode === 'smart'
+    const limit = request.limit ?? this.config.defaultRecallLimit
+    const candidateLimit = semantic ? Math.max(limit, Math.min(50, Math.max(20, limit * 4))) : limit
+    const readonly = request.inspect === true ? ['--readonly'] : []
     const args = mode === 'keyword'
-      ? ['search', request.query, '--limit', String(request.limit ?? this.config.defaultRecallLimit)]
-      : ['recall', request.query, '--limit', String(request.limit ?? this.config.defaultRecallLimit)]
+      ? [...readonly, 'search', request.query, '--limit', String(candidateLimit)]
+      : [...readonly, 'recall', request.query, '--limit', String(candidateLimit)]
+    if (semantic) args.push('--verbose')
     if (mode === 'basic') args.push('--basic')
     if (mode !== 'keyword') {
       if (request.category !== undefined) args.push('--cat', request.category)
       if (request.source !== undefined) args.push('--source', request.source)
       if (request.intent !== undefined) args.push('--intent', request.intent)
     }
-    const payload = await this.runner.runJson(args, { ...(signal === undefined ? {} : { signal }), store: body.id })
+    const options = { ...(signal === undefined ? {} : { signal }), store: body.id }
+    let payload: JsonValue
+    try {
+      payload = await this.runner.runJson(args, options)
+    } catch (error) {
+      if (!semantic || signal?.aborted || !(error instanceof Error)) throw error
+      const prefix = `mnemon ${args.join(' ')} exited `
+      const detail = error.message.startsWith(prefix) ? error.message.slice(prefix.length) : error.message
+      if (!/^(?:[1-9]\d*:\s*)?(?:Error:\s*)?unknown flag: --verbose[ \t]*(?:\r?\n|$)/u.test(detail)) throw error
+      const legacyArgs = [...args]
+      legacyArgs.splice(readonly.length + 4, 1)
+      payload = await this.runner.runJson(legacyArgs, options)
+    }
     const wrapper = record(payload)
     const values = Array.isArray(payload) ? payload : Array.isArray(wrapper?.results) ? wrapper.results : []
-    const hint = text(wrapper?.hint)
+    const candidates = values.flatMap(value => {
+      const insight = normalizeInsight(value)
+      if (insight === undefined) return []
+      const item = record(value)
+      const similarity = number(record(item?.signals)?.similarity)
+      return [{ insight, similarity, superseded: item?.superseded === true }]
+    })
+    if (semantic && candidates.some(candidate => candidate.similarity !== undefined && candidate.similarity > 0)) {
+      for (const candidate of candidates) {
+        const { insight, similarity } = candidate
+        delete insight.confidence
+        if (similarity === undefined) {
+          if (!candidate.superseded) delete insight.score
+        } else {
+          const relevance = Math.min(1, Math.max(0, similarity))
+          insight.score = candidate.superseded ? Math.min(relevance, insight.score ?? 0) : relevance
+        }
+      }
+      candidates.sort((left, right) => (right.insight.score ?? -1) - (left.insight.score ?? -1))
+    }
+    const hint = text(wrapper?.hint) ?? text(record(wrapper?.meta)?.hint)
     return {
-      results: values.map(normalizeInsight).filter((entry): entry is Insight => entry !== undefined),
+      results: candidates.slice(0, limit).map(candidate => candidate.insight),
       ...(hint === undefined ? {} : { hint }),
     }
   }
@@ -234,24 +257,39 @@ export class MnemonNativeProvider implements MemoryProviderAdapter {
 
   async rememberMany(body: MemorySpace, requests: readonly RememberRequest[], signal?: AbortSignal): Promise<JsonValue[]> {
     if (requests.length === 0) return []
-    // Bulk archival preserves exact committed facts. Native's normal semantic
-    // deduplication can skip a distinct configuration or correction that merely
-    // resembles an earlier entry. Reuse only byte-identical persisted content,
-    // and import the remaining originals without semantic replacement.
     const existing = new Map((await this.allNativeInsights(body, signal, true)).map(entry => [entry.content, entry]))
     const ordered = new Array<JsonValue>(requests.length)
-    const pending = new Map<string, { request: RememberRequest; indexes: number[] }>()
+    const reused = new Set<number>()
+    let pending = new Map<string, { request: RememberRequest; indexes: number[] }>()
+    const queue = (index: number) => {
+      const request = requests[index]!
+      const group = pending.get(request.content)
+      if (group === undefined) pending.set(request.content, { request, indexes: [index] })
+      else group.indexes.push(index)
+    }
     for (const [index, request] of requests.entries()) {
       const exact = existing.get(request.content)
-      if (exact !== undefined) ordered[index] = { action: 'skipped', id: exact.id, content: exact.content }
+      if (exact === undefined) queue(index)
       else {
-        const group = pending.get(request.content)
-        if (group === undefined) pending.set(request.content, { request, indexes: [index] })
-        else group.indexes.push(index)
+        ordered[index] = { action: 'skipped', id: exact.id, content: exact.content }
+        reused.add(index)
       }
     }
-    const batch = [...pending.values()]
-    if (batch.length === 0) return ordered
+    while (pending.size > 0) {
+      const pruned = await this.importExact(body, [...pending.values()], ordered, signal)
+      pending = new Map()
+      for (const index of reused) {
+        const id = record(ordered[index])?.id
+        if (typeof id === 'string' && pruned.has(id)) {
+          reused.delete(index)
+          queue(index)
+        }
+      }
+    }
+    return ordered
+  }
+
+  private async importExact(body: MemorySpace, batch: ReadonlyArray<{ request: RememberRequest; indexes: number[] }>, ordered: JsonValue[], signal?: AbortSignal): Promise<Set<string>> {
     const temporary = mkdtempSync(join(tmpdir(), 'dsh-mnemon-runtime-archive-'))
     const draftPath = join(temporary, 'memory-draft.json')
     try {
@@ -261,7 +299,7 @@ export class MnemonNativeProvider implements MemoryProviderAdapter {
         insights: batch.map(({ request }) => ({
           content: request.content,
           category: request.category,
-          importance: request.importance,
+          importance: request.importance ?? 3,
           source: request.source,
           ...(request.tags === undefined ? {} : { tags: request.tags }),
           ...(request.entities === undefined ? {} : { entities: request.entities }),
@@ -296,9 +334,18 @@ export class MnemonNativeProvider implements MemoryProviderAdapter {
           ordered[originalIndex] = offset === 0 ? row : { ...row, action: 'skipped' }
         }
       }
-      return ordered
+      return new Set(stringArray(summary?.auto_pruned_ids) ?? [])
     } finally {
       rmSync(temporary, { recursive: true, force: true })
+    }
+  }
+
+  async get(body: MemorySpace, id: string, signal?: AbortSignal): Promise<Insight | undefined> {
+    try {
+      return normalizeInsight(await this.runner.runJson(['--readonly', 'show', id], { ...(signal === undefined ? {} : { signal }), store: body.id }))
+    } catch (error) {
+      if (error instanceof Error && /no rows in result set/u.test(error.message)) return undefined
+      throw error
     }
   }
 

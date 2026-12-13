@@ -1,5 +1,6 @@
-import type { HostSessionEvent } from "./dsh.ts"
-import type { TurnMemoryActivity, TurnMemoryActivitySnapshot } from "./protocol.ts"
+import { SessionEventCursor } from './session-events.ts'
+import type { HostSession, HostSessionEvent } from "./dsh.ts"
+import { memoryTool, type TurnMemoryActivity, type TurnMemoryActivitySnapshot } from "./protocol.ts"
 import { parseMnemonActivityMeta } from './activity-presentation.ts'
 
 export type { TurnMemoryActivity, TurnMemoryActivitySnapshot } from "./protocol.ts"
@@ -9,19 +10,13 @@ interface PendingCall {
   name: string
 }
 
-const RECALL_TOOLS = new Set(['mnemon_recall', 'mnemon_related'])
-const INSPECTION_TOOLS = new Set(['mnemon_status', 'mnemon_memory_bodies'])
-const WRITE_TOOLS = new Set([
-  'mnemon_remember',
-  'mnemon_forget',
-  'mnemon_link',
-  'mnemon_document_manage',
-  'mnemon_document_create',
-  'mnemon_runtime_memory',
-  'mnemon_memory_body_create',
-  'mnemon_memory_body_update',
-  'mnemon_memory_body_merge',
-])
+function counter(name: string): 'recalls' | 'writes' | 'documentSearches' | 'inspections' | undefined {
+  const tool = memoryTool(name)
+  if (tool?.sourceTypeId === undefined) return undefined
+  if (tool.kind === 'write') return 'writes'
+  if (tool.kind === 'inspect') return 'inspections'
+  return tool.sourceTypeId === 'documents' ? 'documentSearches' : 'recalls'
+}
 
 function eventTurn(event: HostSessionEvent): number | undefined {
   return typeof event.data.turn === 'number' ? event.data.turn : undefined
@@ -37,39 +32,67 @@ function emptyActivity(turn: number): TurnMemoryActivity {
     retrieved: [], writebacks: [] }
 }
 
-/**
- * Incremental durable-log projection. Repeated UI reads process only events
- * appended since the previous snapshot instead of rescanning the full session.
- */
 export class TurnActivityProjection {
+  private readonly cursor = new SessionEventCursor()
   private eventCount = 0
   private lastEventSeq: number | undefined
   private readonly pending = new Map<string, PendingCall>()
   private readonly byTurn = new Map<number, TurnMemoryActivity>()
+  private readonly snapshotCache = new Map<number, TurnMemoryActivity>()
+  private maxTurn = -Infinity
+  private monotonicTurns = true
 
   reset(): void {
     this.eventCount = 0
     this.lastEventSeq = undefined
     this.pending.clear()
     this.byTurn.clear()
+    this.snapshotCache.clear()
+    this.maxTurn = -Infinity
+    this.monotonicTurns = true
   }
 
   snapshot(events: readonly HostSessionEvent[]): TurnMemoryActivitySnapshot {
-    const currentLastSeq = events.at(-1)?.seq
+    const currentLastSeq = events.length === 0 ? undefined : events[events.length - 1]!.seq
     if (events.length < this.eventCount || (events.length === this.eventCount && this.lastEventSeq !== currentLastSeq)) this.reset()
 
     for (let index = this.eventCount; index < events.length; index += 1) this.consume(events[index]!)
     this.eventCount = events.length
     this.lastEventSeq = currentLastSeq
 
+    return this.result(typeof currentLastSeq === 'number' ? currentLastSeq : events.length)
+  }
+
+  snapshotSession(session: HostSession): TurnMemoryActivitySnapshot {
+    return this.result(this.cursor.consume(session, event => this.consume(event), () => this.reset()))
+  }
+
+  turnSnapshot(session: HostSession, turn: number): TurnMemoryActivity | undefined {
+    this.cursor.consume(session, event => this.consume(event), () => this.reset())
+    const activity = this.byTurn.get(turn)
+    return activity === undefined ? undefined : this.cloneActivity(activity)
+  }
+
+  private cloneActivity(activity: TurnMemoryActivity): TurnMemoryActivity {
+    let cached = this.snapshotCache.get(activity.turn)
+    if (cached === undefined) {
+      cached = {
+        ...activity,
+        names: [...activity.names],
+        retrieved: activity.retrieved.map(read => ({ ...read, items: read.items.map(item => ({ ...item })) })),
+        writebacks: activity.writebacks.map(write => ({ ...write, item: { ...write.item } })),
+      }
+      this.snapshotCache.set(activity.turn, cached)
+    }
+    return cached
+  }
+
+  private result(cursor: number): TurnMemoryActivitySnapshot {
+    const ordered = [...this.byTurn.values()]
+    if (!this.monotonicTurns) ordered.sort((left, right) => left.turn - right.turn)
     return {
-      cursor: typeof currentLastSeq === 'number' ? currentLastSeq : events.length,
-      activities: [...this.byTurn.values()]
-        .sort((left, right) => left.turn - right.turn)
-        .map(activity => ({ ...activity, names: [...activity.names],
-          retrieved: activity.retrieved.map(read => ({ ...read, items: read.items.map(item => ({ ...item })) })),
-          writebacks: activity.writebacks.map(write => ({ ...write, item: { ...write.item } })),
-        })),
+      cursor,
+      activities: ordered.map(activity => this.cloneActivity(activity)),
     }
   }
 
@@ -94,6 +117,10 @@ export class TurnActivityProjection {
     if (activity === undefined) {
       activity = emptyActivity(call.turn)
       this.byTurn.set(call.turn, activity)
+      if (call.turn < this.maxTurn) this.monotonicTurns = false
+      else this.maxTurn = call.turn
+    } else {
+      this.snapshotCache.delete(call.turn)
     }
     activity.count += 1
     activity.names.push(call.name)
@@ -104,9 +131,7 @@ export class TurnActivityProjection {
     const semantic = parseMnemonActivityMeta(event.data.meta, callId, call.name)
     if (semantic.read !== undefined) activity.retrieved.push(semantic.read)
     if (semantic.writeback !== undefined) activity.writebacks.push(semantic.writeback)
-    if (call.name === 'mnemon_document_search') activity.documentSearches += 1
-    else if (RECALL_TOOLS.has(call.name)) activity.recalls += 1
-    else if (WRITE_TOOLS.has(call.name)) activity.writes += 1
-    else if (INSPECTION_TOOLS.has(call.name)) activity.inspections += 1
+    const counted = counter(call.name)
+    if (counted !== undefined) activity[counted] += 1
   }
 }

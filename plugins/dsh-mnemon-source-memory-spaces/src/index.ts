@@ -14,14 +14,13 @@ export const inject = ['mnemonMemory']
 
 export const memoryPlugin = defineMemoryPlugin({
   packageName: name,
-  label: { en: 'Memory Spaces', 'zh-CN': '记忆空间' },
-  description: { en: 'Provider-backed durable evidence recalled on demand across tasks and sessions.', 'zh-CN': '由 Provider 支撑的持久证据，按需跨任务与会话召回。' },
+  label: { en: 'Memory Spaces', 'zh-CN': '记忆空间', ja: 'メモリスペース', es: 'Espacios de memoria', fr: 'Espaces de mémoire', de: 'Speicherbereiche', ru: 'Пространства памяти', pt: 'Espaços de memória' },
+  description: { en: 'Provider-backed durable evidence recalled on demand across tasks and sessions.', 'zh-CN': '由 Provider 支撑的持久证据，按需跨任务与会话召回。', ja: 'プロバイダーが保持する永続的な記憶を、タスクやセッションを跨いでオンデマンドに検索。', es: 'Evidencia duradera respaldada por Proveedores, recuperada bajo demanda entre tareas y sesiones.', fr: 'Preuves durables adossées à des Fournisseurs, rappelées à la demande entre tâches et sessions.', de: 'Anbieter-gestützte dauerhafte Belege, die bei Bedarf aufgaben- und sitzungsübergreifend abgerufen werden.', ru: 'Долгосрочные данные на базе Провайдеров, извлекаемые по запросу между задачами и сессиями.', pt: 'Evidências duráveis mantidas por Provedores e recuperadas sob demanda entre tarefas e sessões.' },
   roles: ['source'],
   provides: [{ id: 'source' }, { id: 'source.durable-evidence' }],
 })
 
 export interface Config extends SourceConfig {
-  /** Explicit Source-private children; resolved by DSH's module Loader. */
   providers: Array<string | MemorySpaceProviderDeclaration>
 }
 
@@ -35,7 +34,6 @@ export const Config = z.intersect([MemorySpacesConfig, z.object({
   providers: z.array(z.union([z.string(), MemorySpaceProviderDeclarationSchema] as const)).default([]),
 })]) as unknown as z<Config>
 
-/** DSH's cordis-plugin-loader always provides these members. */
 interface LoaderLike {
   locate(fiber?: unknown): string | undefined
   import(specifier: string): Promise<unknown>
@@ -57,11 +55,8 @@ export interface InstallMemorySpacesOptions {
 }
 
 export interface MemorySpaceProviderDeclaration {
-  /** Installed package specifier; no built-in implementation registry. */
   use: string
-  /** Stable child identity; defaults to the module type id when omitted. */
   instanceId?: string
-  /** Validated by the child module's Cordis Config schema, when supplied. */
   config?: unknown
 }
 
@@ -73,7 +68,6 @@ function importedProviderModule(loader: LoaderLike, value: unknown, specifier: s
   return defineMemorySpaceProvider(unwrapped as MemorySpaceProviderModule<unknown>)
 }
 
-/** Resolve only the explicitly listed children; no dependency scanning occurs. */
 export async function resolveMemorySpaceProviderEntries(
   ctx: Context,
   declarations: readonly (string | MemorySpaceProviderDeclaration)[],
@@ -99,7 +93,6 @@ export async function resolveMemorySpaceProviderEntries(
   return entries
 }
 
-/** Compose an explicit Provider child list into one effective Source. */
 export async function installMemorySpaces(
   ctx: Context,
   entries: readonly MemorySpaceProviderEntry[],
@@ -117,7 +110,11 @@ export async function installMemorySpaces(
       if (!privateHost.has(entry.instanceId)) throw new Error(`Memory Space Provider child did not install a definition: ${entry.instanceId}`)
     }
     const snapshot = privateHost.snapshot()
-    installMemory(ctx, { plugin: memoryPlugin, sources: [createMemorySpacesSource(snapshot, options.config)] }, {
+    installMemory(ctx, { plugin: memoryPlugin, sources: [createMemorySpacesSource(snapshot, options.config, async reference => {
+      const credentials = ctx.get('credentials', false) as { readRecord(key: string): Promise<unknown> } | undefined
+      if (credentials === undefined) throw new Error('DSH credentials service is unavailable')
+      return credentials.readRecord(reference)
+    })] }, {
       instanceId: entryId,
       effectiveDigest: 'providers:' + memoryConfigurationDigest({ providers: snapshot.digest, config: options.config ?? {} }).slice('config:'.length),
     })
@@ -127,7 +124,13 @@ export async function installMemorySpaces(
   }
 }
 
+function isMarketClientShim(ctx: Context): boolean {
+  const loader = ctx.get('loader', false) as LoaderLike | undefined
+  return /(?:^|:)mkt-client-[^:]*$/u.test(loader?.locate(ctx.fiber)?.trim() ?? '')
+}
+
 export async function apply(ctx: Context, config: Config = { providers: [] }): Promise<void> {
+  if (isMarketClientShim(ctx)) return
   const { providers, ...sourceConfig } = config
   await installMemorySpaces(ctx, await resolveMemorySpaceProviderEntries(ctx, providers), { config: sourceConfig })
 }

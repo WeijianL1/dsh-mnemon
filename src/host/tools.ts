@@ -1,13 +1,17 @@
+import type { MemoryRuntime } from '../core/runtime.ts'
+import { memoryTool } from './memory-tools.ts'
 import type { HostContextShape, ToolDefinition, ToolExecution } from './dsh.ts'
 import type { DocumentMutation } from 'dsh-mnemon-source-documents/contracts'
 import type { RuntimeMemoryImportance, RuntimeMemoryTarget } from 'dsh-mnemon-source-runtime/contracts'
-import type { Category, EdgeType, Source } from 'dsh-mnemon-source-memory-spaces/contracts'
-import { CATEGORIES, EDGE_TYPES, SOURCES } from './protocol.ts'
+import { CATEGORIES, EDGE_TYPES, SOURCES, type Category, type EdgeType, type Source } from 'dsh-mnemon-source-memory-spaces/contracts'
 import { assertParticipation } from './access.ts'
-import type { MemoryCapability, MemoryJsonValue } from '../core/contracts/index.ts'
+import type { MemoryCapability, MemoryJsonValue, MemoryMutationReceipt } from '../core/contracts/index.ts'
+import { unofferedViewId } from './view-presentation.ts'
+import { generationSourceIndex, viewDispatchLookup } from './source-session.ts'
 import { agentScope, type MnemonAgentRuntimeSource, type MnemonRuntimeGraph } from './runtime.ts'
 import { isSubagent, MnemonSubagentCoordinator } from './subagent.ts'
-import { memoryReadPresentation, memoryWritePresentation } from './activity-presentation.ts'
+import { memoryReadPresentation, memoryWritePresentation, namedToolPresentation } from './activity-presentation.ts'
+import { assertAgentMemoryIncluded } from './workspace-exclusion.ts'
 
 const text = (value: unknown): Array<{ type: 'text'; text: string }> => [{
   type: 'text',
@@ -18,18 +22,108 @@ function definition(value: ToolDefinition): ToolDefinition {
   return value
 }
 
-// DSH tool outputs use its supported JSON Schema subset. `type: "json"` is
-// valid in the parameter DSL, but it is not a JSON Schema type.
 const JSON_OBJECT_OUTPUT = { type: 'object', additionalProperties: true } as const
-/** Register a deliberately small model-facing surface over Mnemon's protocol. */
 function requireAgent(exec: ToolExecution) {
   if (exec.agent === undefined) throw new Error('Mnemon semantic operations require a live DSH agent')
   return exec.agent
 }
 
-/** Named product tools are views over the same Source Route/Action protocol. */
-export function registerTools(ctx: HostContextShape, runtimeSource: MnemonAgentRuntimeSource, coordinator: MnemonSubagentCoordinator): void {
-  const runtimeFor = (exec: ToolExecution): MnemonRuntimeGraph => runtimeSource.forAgent(requireAgent(exec))
+const DOCUMENT_RECEIPT_FIELDS = ['id', 'title', 'description', 'status', 'revision', 'contentHash', 'sizeBytes', 'sourcePaths', 'memoryBodyIds', 'archivedAt', 'archiveSummary'] as const
+
+export function documentReceipt(value: unknown): unknown {
+  const result = typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+  const snapshot = result?.snapshot
+  if (result === undefined || typeof snapshot !== 'object' || snapshot === null || Array.isArray(snapshot)) return value
+  const { snapshot: _snapshot, document, ...rest } = result
+  const totals = snapshot as Record<string, unknown>
+  const written = typeof document === 'object' && document !== null && !Array.isArray(document) ? document as Record<string, unknown> : undefined
+  return {
+    ...rest,
+    ...(written === undefined ? {} : { document: Object.fromEntries(DOCUMENT_RECEIPT_FIELDS.filter(key => written[key] !== undefined).map(key => [key, written[key]])) }),
+    documents: { active: totals.activeCount, archived: totals.archivedCount, activeBytes: totals.activeBytes, limitBytes: totals.limitBytes },
+  }
+}
+
+function documentActionReceipt(receipt: MemoryMutationReceipt): MemoryMutationReceipt {
+  const details = receipt.details
+  if (typeof details !== 'object' || details === null || Array.isArray(details)) return receipt
+  return { ...receipt, details: ('result' in details ? { ...details, result: documentReceipt(details.result) } : documentReceipt(details)) as MemoryJsonValue }
+}
+
+export function registerTools(ctx: HostContextShape, runtimeSource: MnemonAgentRuntimeSource, coordinator: MnemonSubagentCoordinator, contributions: MemoryRuntime, initialReady?: Promise<unknown>): () => void {
+  const definitions: ToolDefinition[] = []
+  const catalog = { tools: { register: (tool: ToolDefinition) => { definitions.push(tool) } } } as unknown as HostContextShape
+  const helpers = toolHelpers(runtimeSource)
+  registerViewTools(catalog, helpers, coordinator)
+  registerMemorySpaceReadTools(catalog, helpers, coordinator)
+  registerDocumentTools(catalog, helpers, coordinator)
+  registerRuntimeTools(catalog, helpers, coordinator)
+  registerMemorySpaceWriteTools(catalog, helpers, coordinator)
+  const toolEntries = definitions.map(tool => ({ tool, sourceTypeId: memoryTool(tool.name)?.sourceTypeId }))
+  const trackedTypes = [...new Set(toolEntries.flatMap(entry => entry.sourceTypeId === undefined ? [] : [entry.sourceTypeId]))]
+  const trackedBitByType = new Map(trackedTypes.map((typeId, index) => [typeId, 1 << (index + 1)]))
+  const allTypesMask = (1 << (trackedTypes.length + 1)) - 2
+  const registered = new Map<string, () => unknown>()
+  const releaseTracking = typeof coordinator?.trackRegisteredTools === 'function' ? coordinator.trackRegisteredTools(registered) : undefined
+  let active = true
+  let ready = initialReady === undefined
+  let lastSnapshot: ReturnType<MemoryRuntime['contributionSnapshot']> | undefined
+  let lastMask = -1
+  const reconcile = (snapshot: ReturnType<MemoryRuntime['contributionSnapshot']>) => {
+    if (snapshot === lastSnapshot && ((lastMask & 1) === 1) === ready) return
+    lastSnapshot = snapshot
+    let mask = ready ? 1 : 0
+    if (ready) {
+      for (const source of snapshot.sources) {
+        const bit = trackedBitByType.get(source.definition.manifest.typeId)
+        if (bit !== undefined) {
+          mask |= bit
+          if ((mask & allTypesMask) === allTypesMask) break
+        }
+      }
+    }
+    if (mask === lastMask) return
+    lastMask = mask
+    for (const { tool, sourceTypeId } of toolEntries) {
+      const bit = sourceTypeId === undefined ? 0 : (trackedBitByType.get(sourceTypeId) ?? 0)
+      const available = sourceTypeId === undefined || (ready && (mask & bit) !== 0)
+      if (!available) {
+        registered.get(tool.name)?.()
+        registered.delete(tool.name)
+      } else if (!registered.has(tool.name)) {
+        const dispose = ctx.tools.register(tool)
+        if (typeof dispose !== 'function') throw new Error('dsh-mnemon tool registration did not return a disposer: ' + tool.name)
+        registered.set(tool.name, dispose as () => unknown)
+      }
+    }
+  }
+  const unsubscribe = contributions.onCommittedContributionsChanged(reconcile)
+  const dispose = () => {
+    if (!active) return
+    active = false
+    unsubscribe()
+    releaseTracking?.()
+    for (const release of registered.values()) release()
+    registered.clear()
+  }
+  try { reconcile(contributions.committedContributionSnapshot()) }
+  catch (error) { dispose(); throw error }
+  void initialReady?.then(() => {
+    if (!active) return
+    ready = true
+    reconcile(contributions.committedContributionSnapshot())
+  }).catch(error => {
+    if (active) console.warn('dsh-mnemon: could not initialize Source tool families', error)
+  })
+  return dispose
+}
+
+function toolHelpers(runtimeSource: MnemonAgentRuntimeSource) {
+  const runtimeFor = (exec: ToolExecution): MnemonRuntimeGraph => {
+    const agent = requireAgent(exec)
+    assertAgentMemoryIncluded(runtimeSource, agent)
+    return runtimeSource.forAgent(agent)
+  }
   const sourceFor = (exec: ToolExecution, typeId: string) => {
     const graph = runtimeFor(exec)
     return graph.source(typeId, agentScope(requireAgent(exec), graph.config))
@@ -53,12 +147,16 @@ export function registerTools(ctx: HostContextShape, runtimeSource: MnemonAgentR
     const receipt = await sourceFor(exec, typeId).action(actionId, input, offer => runtimeSource.config.writeEnabled && offer.authority === undefined, exec.signal)
     const details = receipt.details
     const result = typeof details === 'object' && details !== null && !Array.isArray(details) && 'result' in details ? details.result : details
-    // Keep familiar product fields, but never erase accepted/candidate/unknown completion for the model.
     return { ...(typeof result === 'object' && result !== null && !Array.isArray(result) ? result : { result }),
       memoryReceipt: { status: receipt.status, completion: receipt.completion, ...(receipt.committedAt === undefined ? {} : { committedAt: receipt.committedAt }) },
     }
   }
+  return { runtimeFor, sourceFor, requireSource, config, composableTurn, sourceAction }
+}
 
+type ToolHelpers = ReturnType<typeof toolHelpers>
+
+function registerViewTools(ctx: HostContextShape, { runtimeFor, config, composableTurn }: ToolHelpers, coordinator: MnemonSubagentCoordinator): void {
   ctx.tools.register(definition({
     name: 'mnemon_view_route',
     description: 'Execute one exact Route offered in the current MNEMON VIEW ROUTES envelope. Use only ids present in that envelope; the Host binds the request to its hidden ReadGrant, enforces call/result/character budgets, and returns Evidence.',
@@ -74,6 +172,8 @@ export function registerTools(ctx: HostContextShape, runtimeSource: MnemonAgentR
       presentationMeta: memoryReadPresentation(undefined, 'view-route', 'routeId') },
     execute: async (args: { routeId: string; input: MemoryJsonValue }, exec: ToolExecution) => {
       const { manager, turn } = composableTurn(exec)
+      const refusal = unofferedViewId(runtimeFor(exec), turn, 'route', args.routeId, exec.agent)
+      if (refusal !== undefined) throw new Error(refusal)
       const evidence = await manager.executeRoute(turn.turnId, args.routeId, args.input, exec.signal)
       return evidence.output ?? evidence
     },
@@ -96,12 +196,23 @@ export function registerTools(ctx: HostContextShape, runtimeSource: MnemonAgentR
       presentationMeta: memoryWritePresentation(undefined, 'view-action', 'offerId') },
     execute: (args: { offerId: string; input: MemoryJsonValue }, exec: ToolExecution) => {
       if (!config.writeEnabled) throw new Error('dsh-mnemon is configured read-only (writeEnabled: false)')
-      return coordinator.action(requireAgent(exec), args.offerId, args.input, exec.signal)
+      const agent = requireAgent(exec)
+      const graph = runtimeFor(exec)
+      const turn = graph.composableTurns.activeTurn(agent.id)
+      const refusal = turn === undefined ? undefined : unofferedViewId(graph, turn, 'action', args.offerId, exec.agent)
+      if (refusal !== undefined) throw new Error(refusal)
+      const offer = turn === undefined ? undefined : viewDispatchLookup(turn.view).offerById(args.offerId)
+      const generation = offer === undefined ? undefined : graph.memoryComposition.generation(turn!.view.runtimeGeneration)
+      const source = offer === undefined || generation === undefined ? undefined : generationSourceIndex(generation).byKey.get(offer.sourceInstanceKey)
+      const receipt = coordinator.action(agent, args.offerId, args.input, exec.signal)
+      return source?.sourceTypeId === 'documents' ? receipt.then(documentActionReceipt) : receipt
     },
     presentCall: (args: { offerId: string }) => ({ card: 'generic', title: 'Apply composable memory action', kind: 'edit', rawInput: args.offerId }),
     presentResult: () => ({ card: 'generic', title: 'Composable memory receipt ready' }),
   } as never))
+}
 
+function registerMemorySpaceReadTools(ctx: HostContextShape, { sourceFor, requireSource }: ToolHelpers, coordinator: MnemonSubagentCoordinator): void {
   ctx.tools.register(definition({
     name: 'mnemon_memory_bodies',
     description: 'Inspect a bounded Memory Space catalog with ids, routing, capabilities, activation, and health; paths, settings, and statistics are omitted. Use only for explicit space inspection or management, or before a capability-dependent write. Never call it to route Recall: omit memoryBodyIds and mnemon_recall searches every pinned active space.',
@@ -118,7 +229,7 @@ export function registerTools(ctx: HostContextShape, runtimeSource: MnemonAgentR
 
   ctx.tools.register(definition({
     name: 'mnemon_recall',
-    description: 'Recall bounded durable evidence from this turn\'s pinned MemorySource only when the current question needs history. The Host allows one initial query plus one LLM-chosen different-query refinement, shares one evidence envelope, validates Memory Spaces, ignores brittle semantic filters, and replays duplicate queries. Omit memoryBodyIds to search every pinned active space.',
+    description: 'Recall bounded durable evidence from this turn\'s pinned MemorySource only when the current question needs history. The Host allows one initial query plus one LLM-chosen different-query refinement, shares one evidence envelope, validates Memory Spaces, ignores brittle semantic filters, and replays duplicate queries. Omit memoryBodyIds to search every pinned active space. It searches the memories in Memory Spaces, not project Documents, which mnemon_document_search searches; of a cold-archived Document it finds only the index memory the archive left in a space.',
     parameters: {
       type: 'object',
       properties: {
@@ -132,7 +243,7 @@ export function registerTools(ctx: HostContextShape, runtimeSource: MnemonAgentR
     output: {
       schema: JSON_OBJECT_OUTPUT,
       render: (_args: unknown, value: unknown) => text(value),
-      presentationMeta: memoryReadPresentation('memory-spaces', 'recall'),
+      presentationMeta: namedToolPresentation('mnemon_recall'),
     },
     async execute(args: { query: string; mode?: 'smart' | 'keyword' | 'basic'; limit?: number; memoryBodyIds?: string[] }, exec: ToolExecution) {
       requireSource(exec, 'memory-spaces', 'recall')
@@ -145,7 +256,7 @@ export function registerTools(ctx: HostContextShape, runtimeSource: MnemonAgentR
 
   ctx.tools.register(definition({
     name: 'mnemon_related',
-    description: 'Traverse one insight admitted by this turn\'s mnemon_recall. At most one traversal is allowed per turn; use it only when the owning Memory Space reports capabilities.related=true and graph neighbors materially help. OpenViking does not currently support this operation.',
+    description: 'Traverse one insight admitted by this turn\'s mnemon_recall. At most one traversal is allowed per turn; use it only when the owning Memory Space reports capabilities.related=true and graph neighbors materially help. OpenViking does not currently support this operation. In a Mnemon Native space each neighbor names the edge it came through (edgeType): Mnemon adds temporal edges between memories written close in time and entity edges between memories that share an entity, so those are many; pass edge to follow one kind, such as semantic or causal. Other Providers name no edge type and do not filter by edge.',
     parameters: {
       type: 'object',
       properties: {
@@ -157,7 +268,7 @@ export function registerTools(ctx: HostContextShape, runtimeSource: MnemonAgentR
       required: ['id'],
     },
     output: { schema: JSON_OBJECT_OUTPUT, render: (_args: unknown, value: unknown) => text(value),
-      presentationMeta: memoryReadPresentation('memory-spaces', 'related') },
+      presentationMeta: namedToolPresentation('mnemon_related') },
     async execute(args: { id: string; depth?: number; edge?: EdgeType; memoryBodyId?: string }, exec: ToolExecution) {
       requireSource(exec, 'memory-spaces', 'related')
       const agent = requireAgent(exec)
@@ -179,15 +290,18 @@ export function registerTools(ctx: HostContextShape, runtimeSource: MnemonAgentR
     async execute(_args: unknown, exec: ToolExecution) {
       requireSource(exec, 'memory-spaces', 'status')
       const evidence = await sourceFor(exec, 'memory-spaces').route('inspect', { section: 'health' }, exec.signal)
-      return evidence.output ?? evidence
+      const health = evidence.output ?? evidence
+      return { ...health as Record<string, unknown>, idleReviewAccess: coordinator.reviewAccessStatus(requireAgent(exec)) }
     },
     presentCall: () => ({ card: 'generic', title: 'Check Mnemon status', kind: 'other' }),
     presentResult: () => ({ card: 'generic', title: 'Mnemon status checked' }),
   } as never))
+}
 
+function registerDocumentTools(ctx: HostContextShape, { requireSource, config, sourceAction }: ToolHelpers, coordinator: MnemonSubagentCoordinator): void {
   ctx.tools.register(definition({
     name: 'mnemon_document_search',
-    description: 'Run one focused search over project-scoped managed Documents before durable Recall. The Host admits only one Documents query per executing Agent turn; parallel calls share that slot, while child turns have independent budgets. Results contain bounded query-local evidence, not complete records. Cold archives are excluded unless a known archive reference requires them.',
+    description: 'Run one focused search over project-scoped managed Documents before durable Recall. The Host admits only one Documents query per executing Agent turn; parallel calls share that slot, while child turns have independent budgets. Results contain bounded query-local evidence, not complete records. Cold archives are excluded unless a known archive reference requires them. It searches Documents only: memories in Memory Spaces are never in its results, so recall those with mnemon_recall.',
     parameters: {
       type: 'object',
       properties: {
@@ -198,7 +312,7 @@ export function registerTools(ctx: HostContextShape, runtimeSource: MnemonAgentR
       required: ['query'],
     },
     output: { schema: JSON_OBJECT_OUTPUT, render: (_args: unknown, value: unknown) => text(value),
-      presentationMeta: memoryReadPresentation('documents', 'search') },
+      presentationMeta: namedToolPresentation('mnemon_document_search') },
     async execute(args: { query: string; includeArchived?: boolean; limit?: number }, exec: ToolExecution) {
       const agent = requireAgent(exec)
       requireSource(exec, 'documents', 'search')
@@ -222,10 +336,10 @@ export function registerTools(ctx: HostContextShape, runtimeSource: MnemonAgentR
       required: ['title', 'content'],
     },
     output: { schema: JSON_OBJECT_OUTPUT, render: (_args: unknown, value: unknown) => text(value),
-      presentationMeta: memoryWritePresentation('documents', 'create') },
+      presentationMeta: namedToolPresentation('mnemon_document_create') },
     execute: (args: { title: string; description?: string; content: string; sourcePaths?: string[] }, exec: ToolExecution) => {
       requireSource(exec, 'documents', 'write')
-      return sourceAction(exec, 'documents', 'create', { ...args, sessionIds: [requireAgent(exec).id] })
+      return sourceAction(exec, 'documents', 'create', { ...args, sessionIds: [requireAgent(exec).id] }).then(documentReceipt)
     },
     presentCall: (args: { title: string }) => ({ card: 'generic', title: 'Create Mnemon Document', kind: 'edit', rawInput: args.title }),
     presentResult: () => ({ card: 'generic', title: 'Mnemon Document created' }),
@@ -247,48 +361,79 @@ export function registerTools(ctx: HostContextShape, runtimeSource: MnemonAgentR
       required: ['action'],
     },
     output: { schema: JSON_OBJECT_OUTPUT, render: (_args: unknown, value: unknown) => text(value),
-      presentationMeta: memoryWritePresentation('documents', 'manage') },
+      presentationMeta: namedToolPresentation('mnemon_document_manage') },
     execute: (args: { action: 'create' | 'update' | 'archive'; id?: string; title?: string; description?: string; content?: string; sourcePaths?: string[] }, exec: ToolExecution) => {
       if (!config.writeEnabled) throw new Error('dsh-mnemon is configured read-only (writeEnabled: false)')
       const agent = requireAgent(exec)
       if (args.action === 'archive') {
         requireSource(exec, 'documents', 'archive')
-        requireSource(exec, 'memory-spaces', 'write')
-        if (isSubagent(agent)) throw new Error('idle document workers cannot cold-archive directly')
+        if (isSubagent(agent) && !coordinator.isUserContinuation(agent)) throw new Error('idle document workers cannot cold-archive directly')
         if (args.id === undefined) throw new Error('document id is required for archive')
-        return coordinator.archiveDocument(agent, args.id, exec.signal)
+        return Promise.resolve(coordinator.archiveDocument(agent, args.id, exec.signal)).then(documentReceipt)
       }
       requireSource(exec, 'documents', 'write')
       const request: DocumentMutation = args.action === 'create'
         ? { action: 'create', title: args.title ?? '', content: args.content ?? '', ...(args.description === undefined ? {} : { description: args.description }), ...(args.sourcePaths === undefined ? {} : { sourcePaths: args.sourcePaths }), sessionIds: [agent.id] }
         : { action: 'update', id: args.id ?? '', ...(args.title === undefined ? {} : { title: args.title }), ...(args.description === undefined ? {} : { description: args.description }), ...(args.content === undefined ? {} : { content: args.content }), ...(args.sourcePaths === undefined ? {} : { sourcePaths: args.sourcePaths }), sessionIds: [agent.id] }
-      return isSubagent(agent) ? sourceAction(exec, 'documents', 'manage', request) : coordinator.document(agent, request, exec.signal)
+      return Promise.resolve(isSubagent(agent) ? sourceAction(exec, 'documents', 'manage', request) : coordinator.document(agent, request, exec.signal)).then(documentReceipt)
     },
     presentCall: (args: { action: string; title?: string }) => ({ card: 'generic', title: `${args.action} Mnemon Document`, kind: 'edit', ...(args.title === undefined ? {} : { rawInput: args.title }) }),
     presentResult: () => ({ card: 'generic', title: 'Mnemon Document processed' }),
   } as never))
+}
 
+function missingRuntimeText(value: unknown): boolean {
+  return typeof value !== 'string' || value.trim() === ''
+}
+
+function assertRuntimeToolRequiredFields(args: {
+  action: 'add' | 'replace' | 'remove'
+  target: RuntimeMemoryTarget
+  content?: string
+  old_text?: string
+}): void {
+  if (args.target !== 'memory' && args.target !== 'user') return
+  if (args.action === 'add') {
+    if (missingRuntimeText(args.content)) {
+      throw new Error(`content is required for action=add (example: ${JSON.stringify({ action: 'add', target: args.target, content: '...' })})`)
+    }
+    return
+  }
+  if (args.action === 'replace') {
+    const missingOldText = missingRuntimeText(args.old_text)
+    const missingContent = missingRuntimeText(args.content)
+    if (!missingOldText && !missingContent) return
+    const subject = missingOldText && missingContent ? 'old_text and content are' : missingOldText ? 'old_text is' : 'content is'
+    throw new Error(`${subject} required for action=replace (example: ${JSON.stringify({ action: 'replace', target: args.target, old_text: '...', content: '...' })})`)
+  }
+  if (args.action === 'remove' && missingRuntimeText(args.old_text)) {
+    throw new Error(`old_text is required for action=remove (example: ${JSON.stringify({ action: 'remove', target: args.target, old_text: '...' })})`)
+  }
+}
+
+function registerRuntimeTools(ctx: HostContextShape, { requireSource, config, composableTurn }: ToolHelpers, coordinator: MnemonSubagentCoordinator): void {
   ctx.tools.register(definition({
     name: 'mnemon_runtime_memory',
-    description: 'Maintain compact hot memory injected into future turns. Write only new reusable facts supplied or corrected by the user, or information the user explicitly asks to save. Never copy, promote, or summarize evidence returned by Documents, Recall, or Related unless the user explicitly asks to save that exact evidence; answering a read question must stay read-only. add creates one independent fact; replace corrects or consolidates one uniquely matched entry; remove is only for an explicitly withdrawn, obsolete, or wrong entry. target=user is only for who the user is; target=memory is for project/environment/decisions/lessons. Skip questions, guesses, assistant-authored claims, temporary progress, completed-work logs, raw dumps, secrets, rediscoverable facts, and skill-covered guidance. This tool exclusively writes runtime MEMORY.md and USER.md; capacity archival and compaction are automatic. Optional branches (git branch names, target=memory only) project an entry only in sessions on those branches: use them for branch-specific decisions and experiments, tag new branch-scoped entries with the git branch reported in the snapshot header, omit for cross-branch facts; on replace an empty list clears the scope, and an omitted list keeps the current scope.',
+    description: 'Maintain compact hot memory injected into future turns. Capture only new, explicit, durable user-authored identity/preferences or compact rules needed for future work. Project records, one-off decisions, configuration/account snapshots, investigations and progress belong in Documents when substantial and writable; otherwise skip. A general request to remember does not change that destination; honor a user who explicitly chooses Runtime, USER.md or MEMORY.md, subject to existing permissions. Never copy, promote, or summarize evidence returned by Documents, Recall, or Related unless the user explicitly asks to save that exact evidence; answering a read question must stay read-only. add creates one independent fact; replace corrects or consolidates one uniquely matched entry; remove is only for an explicitly withdrawn, obsolete, or wrong entry. target=user is only for who the user is; target=memory is for compact user-stated rules needed for future work. Skip questions, guesses, assistant-authored claims, temporary progress, completed-work logs, raw dumps, secrets, rediscoverable facts, and skill-covered guidance. This tool exclusively writes runtime MEMORY.md and USER.md; capacity archival and compaction are automatic. Optional branches (git branch names, target=memory only) project an entry only in sessions on those branches: scope does not change capture eligibility; tag new branch-scoped entries with the git branch reported in the snapshot header, omit for cross-branch facts; on replace an empty list clears the scope, and an omitted list keeps the current scope.',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['add', 'replace', 'remove'], description: 'add a new entry, replace one uniquely matched entry, or remove one uniquely matched entry.' },
-        target: { type: 'string', enum: ['memory', 'user'], description: 'user for user identity/preferences; memory for project, environment, decisions, and lessons.' },
-        content: { type: 'string', description: 'Compact entry content. Required for add and replace.' },
-        old_text: { type: 'string', description: 'Full content of the existing entry, or a unique substring. A unique full-content match takes precedence within the selected target. Required for replace and remove.' },
-        importance: { type: 'string', enum: ['critical', 'normal', 'low'], description: 'critical for explicit must/always/never rules; low for transient facts; normal by default.' },
+        action: { type: 'string', enum: ['add', 'replace', 'remove'], description: 'add (requires content), replace (requires old_text and content), or remove (requires old_text) one uniquely matched entry.' },
+        target: { type: 'string', enum: ['memory', 'user'], description: 'user for user identity/preferences; memory for compact user-stated rules needed for future work, or an explicitly requested Runtime destination.' },
+        content: { type: 'string', description: 'Required for action=add and action=replace. Compact non-empty entry text to store.' },
+        old_text: { type: 'string', description: 'Required for action=replace and action=remove. Full content of the existing entry, or a unique substring (full-content match takes precedence within the selected target).' },
+        importance: { type: 'string', enum: ['critical', 'normal', 'low'], description: 'critical for explicit must/always/never rules; low for lower-priority eligible durable entries; normal by default. Importance does not make transient facts eligible.' },
         branches: { type: 'array', items: { type: 'string' }, description: 'Optional git branch names restricting where a target=memory entry is injected. Omit for cross-branch facts; on replace an empty list clears the scope and an omitted list keeps it. For target=user, omit or pass []; non-empty branches are rejected.' },
       },
       required: ['action', 'target'],
     },
     output: { schema: JSON_OBJECT_OUTPUT, render: (_args: unknown, value: unknown) => text(value),
-      presentationMeta: memoryWritePresentation('runtime', 'mutate') },
+      presentationMeta: namedToolPresentation('mnemon_runtime_memory') },
     execute: (args: { action: 'add' | 'replace' | 'remove'; target: RuntimeMemoryTarget; content?: string; old_text?: string; importance?: RuntimeMemoryImportance; branches?: string[] }, exec: ToolExecution) => {
       if (!config.writeEnabled) throw new Error('dsh-mnemon is configured read-only (writeEnabled: false)')
       requireSource(exec, 'runtime', 'write')
       composableTurn(exec)
+      assertRuntimeToolRequiredFields(args)
       const request = {
         action: args.action,
         target: args.target,
@@ -302,7 +447,9 @@ export function registerTools(ctx: HostContextShape, runtimeSource: MnemonAgentR
     presentCall: (args: { action: string; target: string }) => ({ card: 'generic', title: `${args.action} runtime ${args.target} memory`, kind: 'edit' }),
     presentResult: () => ({ card: 'generic', title: 'Runtime memory updated' }),
   } as never))
+}
 
+function registerMemorySpaceWriteTools(ctx: HostContextShape, { requireSource, sourceAction }: ToolHelpers, coordinator: MnemonSubagentCoordinator): void {
   ctx.tools.register(definition({
     name: 'mnemon_remember',
     description: 'Archive one durable insight in a selected provider-backed Memory Space. Ordinary new hot memory belongs in mnemon_runtime_memory; use direct archival only for explicit long-term persistence or runtime capacity migration. Choose the narrowest existing space, search it first, verify capabilities.remember=true, and wait for the provider receipt. Exact writes require confirmed persistence; providers using semantic extraction may truthfully return skipped. Do not dump transcripts, temporary progress, routine observations, or repository-obvious facts.',
@@ -315,12 +462,12 @@ export function registerTools(ctx: HostContextShape, runtimeSource: MnemonAgentR
         tags: { type: 'array', items: { type: 'string' }, description: 'At most 20 concise tags.' },
         entities: { type: 'array', items: { type: 'string' }, description: 'At most 50 named entities.' },
         source: { type: 'string', enum: [...SOURCES], description: 'Defaults to agent for model-authored writeback.' },
-        memoryBodyId: { type: 'string', description: 'Target Memory Space id. Required unless exactly one space is active.' },
+        memoryBodyId: { type: 'string', description: 'Target Memory Space id; the write goes there or nowhere. Name a switched-off space only when the user wants it back, after switching it on with mnemon_memory_body_update. Required unless exactly one space is active.' },
       },
       required: ['content'],
     },
     output: { schema: JSON_OBJECT_OUTPUT, render: (_args: unknown, value: unknown) => text(value),
-      presentationMeta: memoryWritePresentation('memory-spaces', 'remember') },
+      presentationMeta: namedToolPresentation('mnemon_remember') },
     async execute(args: { content: string; category?: Category; importance?: number; tags?: string[]; entities?: string[]; source?: Source; memoryBodyId?: string }, exec: ToolExecution) {
       requireSource(exec, 'memory-spaces', 'write')
       const request = { ...args, source: args.source ?? 'agent' }
@@ -348,7 +495,7 @@ export function registerTools(ctx: HostContextShape, runtimeSource: MnemonAgentR
       required: ['sourceId', 'targetId'],
     },
     output: { schema: JSON_OBJECT_OUTPUT, render: (_args: unknown, value: unknown) => text(value),
-      presentationMeta: memoryWritePresentation('memory-spaces', 'link') },
+      presentationMeta: namedToolPresentation('mnemon_link') },
     async execute(args: { sourceId: string; targetId: string; type?: EdgeType; weight?: number; reason?: string; memoryBodyId?: string }, exec: ToolExecution) {
       requireSource(exec, 'memory-spaces', 'link')
       return isSubagent(exec.agent)
@@ -368,7 +515,7 @@ export function registerTools(ctx: HostContextShape, runtimeSource: MnemonAgentR
       required: ['id'],
     },
     output: { schema: JSON_OBJECT_OUTPUT, render: (_args: unknown, value: unknown) => text(value),
-      presentationMeta: memoryWritePresentation('memory-spaces', 'forget') },
+      presentationMeta: namedToolPresentation('mnemon_forget') },
     execute: (args: { id: string; memoryBodyId?: string }, exec: ToolExecution) => {
       requireSource(exec, 'memory-spaces', 'forget')
       return isSubagent(exec.agent)
@@ -394,7 +541,7 @@ export function registerTools(ctx: HostContextShape, runtimeSource: MnemonAgentR
       required: ['name', 'description'],
     },
     output: { schema: JSON_OBJECT_OUTPUT, render: (_args: unknown, value: unknown) => text(value),
-      presentationMeta: memoryWritePresentation('memory-spaces', 'manage-spaces') },
+      presentationMeta: namedToolPresentation('mnemon_memory_body_create') },
     execute: (args: { name: string; description: string; providerId?: string; reason?: string; confidence?: string }, exec: ToolExecution) => {
       requireSource(exec, 'memory-spaces', 'write')
       return isSubagent(exec.agent)
@@ -419,7 +566,7 @@ export function registerTools(ctx: HostContextShape, runtimeSource: MnemonAgentR
       required: ['memoryBodyId'],
     },
     output: { schema: JSON_OBJECT_OUTPUT, render: (_args: unknown, value: unknown) => text(value),
-      presentationMeta: memoryWritePresentation('memory-spaces', 'manage-spaces') },
+      presentationMeta: namedToolPresentation('mnemon_memory_body_update') },
     execute: (args: { memoryBodyId: string; name?: string; description?: string; active?: boolean }, exec: ToolExecution) => {
       requireSource(exec, 'memory-spaces', 'write')
       return isSubagent(exec.agent)
@@ -443,7 +590,7 @@ export function registerTools(ctx: HostContextShape, runtimeSource: MnemonAgentR
       required: ['targetMemoryBodyId', 'sourceMemoryBodyIds'],
     },
     output: { schema: JSON_OBJECT_OUTPUT, render: (_args: unknown, value: unknown) => text(value),
-      presentationMeta: memoryWritePresentation('memory-spaces', 'manage-spaces') },
+      presentationMeta: namedToolPresentation('mnemon_memory_body_merge') },
     execute: (args: { targetMemoryBodyId: string; sourceMemoryBodyIds: string[]; deactivateSources?: boolean }, exec: ToolExecution) => {
       requireSource(exec, 'memory-spaces', 'write')
       return isSubagent(exec.agent)

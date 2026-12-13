@@ -1,22 +1,30 @@
 // @vitest-environment jsdom
-import type { StandardSourceBinding } from '@deepseek-ai/dsh-client-ui-slots'
-import { act, cleanup, render, screen } from '@testing-library/react'
+import { SlotCore, type StandardSourceBinding } from '@deepseek-ai/dsh-client-ui-slots'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { ComponentType } from 'react'
+import { useRef, type ComponentType } from 'react'
+
+const renderCounts = vi.hoisted(() => ({ workspace: 0, settings: 0 }))
 
 vi.mock('../src/client/MnemonWorkbench.tsx', () => ({
-  MnemonWorkbench: ({ sessionId, workspaceSelection }: { sessionId?: string; workspaceSelection?: { effectiveWorkspaceId?: string } }) =>
-    <div data-testid="workspace" data-session={sessionId} data-effective-workspace={workspaceSelection?.effectiveWorkspaceId} />,
+  MnemonWorkbench: ({ sessionId, workspaceSelection }: { sessionId?: string; workspaceSelection?: { effectiveWorkspaceId?: string } }) => {
+    renderCounts.workspace += 1
+    return <div data-testid="workspace" data-session={sessionId} data-effective-workspace={workspaceSelection?.effectiveWorkspaceId} />
+  },
 }))
 vi.mock('../src/client/MnemonSettingsCard.tsx', () => ({
-  MnemonSettingsCard: ({ sessionId, workspaceId, workspaceLabel }: { sessionId?: string; workspaceId?: string; workspaceLabel?: string }) =>
-    <div data-testid="settings" data-session={sessionId} data-workspace={workspaceId} data-label={workspaceLabel} />,
+  MnemonSettingsCard: ({ sessionId, workspaceId, workspaceLabel }: { sessionId?: string; workspaceId?: string; workspaceLabel?: string }) => {
+    renderCounts.settings += 1
+    return <div data-testid="settings" data-session={sessionId} data-workspace={workspaceId} data-label={workspaceLabel} />
+  },
 }))
 vi.mock('../src/client/better-sidebar.tsx', () => ({ mountBetterSidebarTab: () => () => {} }))
 
 import { apply } from '../src/client/index.ts'
 import { consumeMnemonAnchor, dispatchMnemonAnchor } from '../src/client/anchor.ts'
+import { en, type MnemonTranslate } from '../src/client/locales.ts'
 import { MnemonBuiltinWorkspaceHost, MnemonWorkspaceHost } from '../src/client/workspace-mount.tsx'
+import { installMemoryComposer, MemoryComposer, MemoryComposerToggle, MEMORY_COMPOSER_PREFERENCE, useMemoryComposerInset } from '../src/client/memory-composer.tsx'
 import type { Config } from '../src/host/protocol.ts'
 import { settingsScope } from './helpers/settings-scope.ts'
 
@@ -138,6 +146,22 @@ describe('published UI session binding', () => {
     render(<MnemonBuiltinWorkspaceHost {...f.workspaceProps} sessionId="session-b" />)
     act(() => f.current.publish(binding('session-a')))
     expect(screen.getByTestId('workspace').dataset.session).toBe('session-b')
+  })
+
+  it('acquires the composer only for the mounted Builtin owner and releases it on a tab change', () => {
+    const f = fixture()
+    const composer = new MemoryComposer()
+    composer.setCollapsed(true, false)
+    const active = new Set<string>()
+    composer.connect(id => { active.add(id); return () => { active.delete(id) } })
+    const view = render(<MnemonBuiltinWorkspaceHost {...f.workspaceProps} composer={composer} sessionId="session-b" />)
+    expect([...active]).toEqual(['session-b'])
+    act(() => f.current.publish(binding('session-a')))
+    expect([...active]).toEqual(['session-b'])
+    view.rerender(<MnemonBuiltinWorkspaceHost {...f.workspaceProps} composer={composer} sessionId="session-c" />)
+    expect([...active]).toEqual(['session-c'])
+    view.unmount()
+    expect(active.size).toBe(0)
   })
 
   it('does not replace an explicitly absent session scope with the main session', () => {
@@ -264,5 +288,186 @@ describe('published UI session binding', () => {
     dispatchMnemonAnchor({ page: 'status', sessionId: 'session-a' })
     expect(ownClick).toHaveBeenCalledTimes(1)
     expect(consumeMnemonAnchor('session-a')).toMatchObject({ page: 'status' })
+  })
+
+  it('activates Builtin conversation view directly via uiConversation without rAF DOM tab scraping', async () => {
+    const f = fixture()
+    const selectView = vi.fn()
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame')
+    const ctxWithConversation = {
+      ...f.ctx,
+      uiConversation: { views: { select: selectView } },
+      inject(deps: readonly string[], callback: (scoped: unknown) => void) {
+        if (deps.includes('uiConversation')) callback(ctxWithConversation)
+      },
+    }
+    apply(ctxWithConversation as never)
+    await act(async () => {})
+
+    rafSpy.mockClear()
+    dispatchMnemonAnchor({ page: 'status', sessionId: 'session-a' })
+    expect(selectView).toHaveBeenCalledWith('session-a', 'mnemon')
+    expect(rafSpy).not.toHaveBeenCalled()
+  })
+
+  it('does not re-render MnemonWorkspaceHost or MnemonSettingsHost when streaming session updates keep cwd unchanged', () => {
+    const f = fixture()
+    renderCounts.workspace = 0
+    renderCounts.settings = 0
+    render(<MnemonWorkspaceHost {...f.workspaceProps} />)
+    f.renderSettings()
+    const baselineWorkspace = renderCounts.workspace
+    const baselineSettings = renderCounts.settings
+
+    for (let tick = 1; tick <= 5; tick += 1) {
+      act(() => f.catalog.publish({
+        byId: {
+          'session-a': { cwd: '/tmp/workspace-a', title: `Streaming ${tick}`, updatedAt: tick, unread: tick % 2 === 0 } as { cwd?: string },
+          'session-b': { cwd: '/tmp/workspace-b', title: `Other ${tick}` } as { cwd?: string },
+        },
+        current: 'session-a',
+      }))
+    }
+    expect(renderCounts.workspace).toBe(baselineWorkspace)
+    expect(renderCounts.settings).toBe(baselineSettings)
+
+    act(() => f.catalog.publish({
+      byId: { 'session-a': { cwd: '/tmp/workspace-b' }, 'session-b': { cwd: '/tmp/workspace-b' } },
+      current: 'session-a',
+    }))
+    expect(renderCounts.workspace).toBeGreaterThan(baselineWorkspace)
+    expect(renderCounts.settings).toBeGreaterThan(baselineSettings)
+  })
+})
+
+describe('Memory view composer', () => {
+  const t: MnemonTranslate = key => en[key] ?? key
+  const releases: Array<() => void> = []
+  afterEach(() => {
+    for (const stop of releases.splice(0).reverse()) stop()
+    localStorage.clear()
+    vi.unstubAllGlobals()
+  })
+
+  function composerFixture(declared = true) {
+    const core = new SlotCore()
+    const declare = () => core.register({ name: 'root', children: { 'conversation.composer': { kind: 'chain', scope: 'session' } } } as never, (() => null) as never)
+    let owner = declared ? declare() : undefined
+    const slots = {
+      register: core.register.bind(core), spec: core.spec.bind(core),
+      inject(name: string, factory: () => () => void) {
+        let stop: (() => void) | undefined
+        const sync = () => {
+          if (core.specDynamic(name) !== undefined) stop ??= factory()
+          else { stop?.(); stop = undefined }
+        }
+        const unsubscribe = core.subscribeDeclaration(name, sync)
+        sync()
+        return () => { unsubscribe(); stop?.() }
+      },
+    }
+    const installed = installMemoryComposer({ slots } as never, t)
+    releases.push(() => { installed.dispose(); owner?.() })
+    return { core, ...installed, declare: () => { owner = declare() }, withdraw: () => { owner?.(); owner = undefined } }
+  }
+
+  it('collapses only a mounted Memory session, yields to pending interaction, and restores on leaving', () => {
+    const { core, composer } = composerFixture()
+    expect(core.entries('conversation.composer')).toHaveLength(0)
+    const leave = composer.mount('memory-session')
+    const entry = core.entries('conversation.composer')[0]!
+    const select = entry.select!
+    expect(entry.options.priority).toBe(Number.MAX_SAFE_INTEGER)
+    expect(select({ sessionId: 'memory-session' } as never)).toBe(true)
+    expect(select({ sessionId: 'other-session' } as never)).toBeNull()
+    expect(select({ sessionId: undefined } as never)).toBeNull()
+    for (const kind of ['approval', 'question', 'plan']) {
+      expect(select({ sessionId: 'memory-session', pendingInteraction: { kind } } as never)).toBeNull()
+    }
+    leave()
+    expect(core.entries('conversation.composer')).toHaveLength(0)
+  })
+
+  it('restores editors in split panes, including two views of the same session', async () => {
+    const { core, composer } = composerFixture()
+    releases.push(composer.mount('same-session'))
+    expect(core.entries('conversation.composer')).toHaveLength(1)
+    const pane = document.createElement('div'); pane.dataset.composerSeat = ''
+    const other = pane.cloneNode() as HTMLElement
+    await act(async () => { document.body.append(pane, other) })
+    expect(composer.getSnapshot().available).toBe(false)
+    expect(core.entries('conversation.composer')).toHaveLength(0)
+    await act(async () => { other.remove() })
+    expect(composer.getSnapshot().available).toBe(true)
+    expect(core.entries('conversation.composer')).toHaveLength(1)
+  })
+
+  it('saves explicit expand/collapse choices without touching conversation data', () => {
+    const { core, composer } = composerFixture()
+    const leave = composer.mount('a'); releases.push(leave)
+    render(<MemoryComposerToggle composer={composer} t={t} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Show message input' }))
+    expect(core.entries('conversation.composer')).toHaveLength(0)
+    expect(localStorage.getItem(MEMORY_COMPOSER_PREFERENCE)).toBe('expanded')
+    expect(new MemoryComposer().getSnapshot().collapsed).toBe(false)
+    fireEvent.click(screen.getByRole('button', { name: 'Collapse message input' }))
+    expect(core.entries('conversation.composer')).toHaveLength(1)
+    expect(new MemoryComposer().getSnapshot().collapsed).toBe(true)
+  })
+
+  it('reveals the retained editor for Use skill in its own session and follows another window preference', () => {
+    const { core, composer } = composerFixture()
+    releases.push(composer.mount('a'))
+    window.dispatchEvent(new CustomEvent('dsh-mnemon:skill-use', { detail: { sessionId: 'b', name: 'test' } }))
+    expect(core.entries('conversation.composer')).toHaveLength(1)
+    window.dispatchEvent(new CustomEvent('dsh-mnemon:skill-use', { detail: { sessionId: 'a', name: 'test' } }))
+    expect(core.entries('conversation.composer')).toHaveLength(0)
+    window.dispatchEvent(new StorageEvent('storage', { key: MEMORY_COMPOSER_PREFERENCE, newValue: 'collapsed' }))
+    expect(core.entries('conversation.composer')).toHaveLength(1)
+  })
+
+  it('tolerates unavailable browser storage and releases duplicate view leases independently', () => {
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('blocked') })
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('blocked') })
+    const { core, composer } = composerFixture()
+    const first = composer.mount('a'), second = composer.mount('a')
+    first(); first()
+    expect(core.entries('conversation.composer')).toHaveLength(1)
+    expect(() => composer.setCollapsed(false)).not.toThrow()
+    composer.setCollapsed(true)
+    second()
+    expect(core.entries('conversation.composer')).toHaveLength(0)
+  })
+
+  it('waits for the official chain and removes the controls when it is withdrawn', () => {
+    const { core, composer, declare, withdraw } = composerFixture(false)
+    releases.push(composer.mount('a'))
+    render(<MemoryComposerToggle composer={composer} t={t} />)
+    expect(screen.queryByRole('button')).toBeNull()
+    act(declare)
+    expect(screen.getByRole('button', { name: 'Show message input' })).toBeDefined()
+    expect(core.entries('conversation.composer')).toHaveLength(1)
+    act(withdraw)
+    expect(screen.queryByRole('button')).toBeNull()
+    act(declare)
+    expect(core.entries('conversation.composer')).toHaveLength(1)
+  })
+
+  it('reserves the current composer height only in its owning Memory scrollport', () => {
+    let height = 220
+    const callbacks: Array<() => void> = []
+    vi.stubGlobal('ResizeObserver', class { constructor(callback: () => void) { callbacks.push(callback) } observe() {} unobserve() {} disconnect() {} })
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) { return { height: this.hasAttribute('data-composer-seat') ? height : 0 } as DOMRect })
+    function Memory() {
+      const ref = useRef<HTMLElement>(null)
+      useMemoryComposerInset(ref, true)
+      return <main ref={ref} data-testid="memory" />
+    }
+    render(<><div data-conversation-scroll><Memory /><div data-composer-seat /></div><div data-conversation-scroll><main data-testid="other" /><div data-composer-seat /></div></>)
+    expect(screen.getByTestId('memory').style.getPropertyValue('--mn-composer-inset')).toBe('236px')
+    expect(screen.getByTestId('other').style.getPropertyValue('--mn-composer-inset')).toBe('')
+    height = 460
+    act(() => callbacks.forEach(callback => callback()))
+    expect(screen.getByTestId('memory').style.getPropertyValue('--mn-composer-inset')).toBe('476px')
   })
 })

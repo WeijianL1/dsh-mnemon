@@ -1,8 +1,9 @@
 import type { JSX } from 'react'
 import { createContext, useContext } from 'react'
 import { IconSearchOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
-import { translateZh, type MnemonTranslate } from './locales.ts'
+import { translateZh, type LocalePreference, type MnemonTranslate } from './locales.ts'
 import { MnemonDialog, type MnemonDialogProps } from './MnemonDialog.tsx'
+import { MnemonTooltip } from './tooltip.tsx'
 import { appearanceClass } from './view-styles.ts'
 import sidebarCss from './MnemonSidebarView.module.css'
 import css from './MnemonView.module.css'
@@ -17,12 +18,22 @@ export const I18nContext = createContext<MnemonTranslate>(translateZh)
 
 export const LocaleContext = createContext<string>('zh')
 
+export const LocaleFallbackContext = createContext<readonly string[] | undefined>(undefined)
+
+export function useLocalePreference(language: string): LocalePreference {
+  const fallbacks = useContext(LocaleFallbackContext)
+  if (fallbacks === undefined) return language
+  const active = fallbacks[0]
+  return active !== undefined && (language === active || language === formatLocale(active)) ? fallbacks : language
+}
+
 export function useT(): MnemonTranslate { return useContext(I18nContext) }
 
-export function useLocale(): string {
-  const locale = useContext(LocaleContext)
+function formatLocale(locale: string): string {
   return locale === 'en' ? 'en-US' : locale === 'zh' ? 'zh-CN' : locale
 }
+
+export function useLocale(): string { return formatLocale(useContext(LocaleContext)) }
 
 export function humanBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
@@ -53,11 +64,11 @@ export function PageHeader(props: { title: string; description: string; meta?: s
 }
 
 export function PageSpinner({ label }: { label: string }): JSX.Element {
-  return <span className={css.pageSpinner} role="status" aria-label={label} title={label}><i aria-hidden="true" /></span>
+  return <MnemonTooltip label={label} side="bottom"><span className={css.pageSpinner} role="status" aria-label={label}><i aria-hidden="true" /></span></MnemonTooltip>
 }
 
 export function SectionSpinner({ label }: { label: string }): JSX.Element {
-  return <span className={css.sectionSpinner} role="status" aria-label={label} title={label}><i aria-hidden="true" /></span>
+  return <MnemonTooltip label={label} side="bottom"><span className={css.sectionSpinner} role="status" aria-label={label}><i aria-hidden="true" /></span></MnemonTooltip>
 }
 
 export function ProgressiveFooter(props: { visible: number; total: number; pageSize: number; compact?: boolean; onMore: () => void }): JSX.Element | null {
@@ -67,13 +78,11 @@ export function ProgressiveFooter(props: { visible: number; total: number; pageS
   return <div className={props.compact === true ? css.compactListProgress : css.listProgress}><span>{t('common.showing', { visible: props.visible, total: props.total })}</span>{remaining > 0 && <button type="button" className={css.secondaryButton} onClick={props.onMore}>{t('common.showMore', { count: Math.min(props.pageSize, remaining) })}</button>}</div>
 }
 
-/** DSH-style action dialog shared by Sidebar add/write flows. */
 export function SidebarModal(props: Omit<MnemonDialogProps, 'closeLabel'>): JSX.Element {
   const t = useT()
   return <MnemonDialog {...props} closeLabel={t('common.close')} />
 }
 
-/** The search glyph is drawn with DSH's search icon, as every search field shows it. */
 const SEARCH_GLYPH = '⌕'
 
 export function EmptyState(props: { glyph: string; title: string; children: string }): JSX.Element {
@@ -85,7 +94,5 @@ export function EmptyState(props: { glyph: string; title: string; children: stri
   )
 }
 
-// The default product combines Source assets through public package paths.
-// Existing page-kit consumers keep the same class map; Core does not load UI.
 export const memoryPageStyles: Readonly<Record<string, string>> = { ...css, ...runtimeCss, ...documentsCss, ...spacesCss }
 export const memorySidebarStyles: Readonly<Record<string, string>> = { ...sidebarCss, ...runtimeSidebarCss, ...documentsSidebarCss, ...spacesSidebarCss }

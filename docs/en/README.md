@@ -1,10 +1,10 @@
 # Documentation
 
-**English** | [简体中文](../zh-CN/README.md) | [Project home](../../README.md)
+[简体中文](../zh-CN/README.md) | **English** | [Project home](../../README.md)
 
 dsh-mnemon gives DeepSeek Harness three kinds of memory: **runtime memory** in every turn, **Project Documents** searched when a question needs them, and **Memory Spaces** for durable evidence on the Provider you choose. A main strategy decides how they take part in each turn; you pick it, and any enhancements, on the Plugins page. Start with the default Layered strategy; you never need to manage plugins to use it.
 
-[![The Memory composition board on the dsh-mnemon plugin page](../assets/webui-v0.5.19/en/plugin-composition.jpg)](./guides/ui-guide.md#on-the-plugins-page)
+[![The Memory composition board on the dsh-mnemon plugin page](../assets/webui/en/plugin-composition.jpg)](./guides/ui-guide.md#on-the-plugins-page)
 
 ## Use the system
 
@@ -15,6 +15,7 @@ dsh-mnemon gives DeepSeek Harness three kinds of memory: **runtime memory** in e
 | Find your way around the conversation, the Memory System and the Plugins page | [UI guide](./guides/ui-guide.md) |
 | Understand what each component and strategy does | [Capability map](./guides/capabilities.md) |
 | Choose and connect a long-term backend | [Providers](./guides/memory-providers.md) |
+| Manage skills, let them improve from conversations, test them and install more | [Skills](./guides/skills.md) |
 | Back up, move storage or troubleshoot | [Operations](./guides/operations.md) |
 | Upgrade an existing installation | [Compatibility and upgrades](./reference/compatibility.md) |
 
@@ -36,9 +37,28 @@ dsh-mnemon gives DeepSeek Harness three kinds of memory: **runtime memory** in e
 | Adapt a skin to Mnemon backgrounds and transparency | [Skin development](./development/skin-integration.md) |
 | Build, test and capture a real WebUI | [Development and verification](./development/README.md) |
 | Version and release independent packages | [Release process](./development/releasing.md) |
+| Contribute: the rules and verification scripts | [CONTRIBUTING](../../CONTRIBUTING.md) · [Scripts](../../scripts/README.md) |
 
 ## What is new
 
-[v0.5.24](./releases/v0.5.24.md) makes the Entities page count and list every memory that carries an entity, shows them as soon as one is selected, and finds related memories only when asked. [v0.5.23](./releases/v0.5.23.md) reduced repeated work in Runtime compaction, Document queries, space discovery, multi-space recall, batch preparation and Holographic ranking, preserving result order and storage formats. [All releases](./releases/README.md) · [Roadmap](./roadmap.md) · [Historical evidence](../pr-assets/README.md)
+- Conversations in excluded workspaces can resume while sources load. Adding searchable documents can preserve the prompt prefix. Windows CLI discovery now checks custom pnpm and npm directories. [v0.5.67](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.67)
+- DSH 0.3.0-alpha.1 joins the supported 0.2.x hosts. You can rename and merge local skills, choose a custom skill directory, and limit idle reviews across sessions. [v0.5.66](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.66)
+- A turn can continue without memory if its memory host shuts down. PTC idle reviews can recover from a direct tool call and record their result after the enclosing `run_code` call succeeds. [v0.5.65](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.65)
+- The DSH Mnemon settings page groups options under Composition, Storage and General. Unapplied edits survive tab switches. Long document titles leave Edit and Delete together, and startup cleanup reads less session data. [v0.5.64](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.64)
+- Auto saves show elapsed time and keep the result when you close and reopen the dialog. Overdue Git backups resume after DSH starts, including for local repositories that use no credentials. [v0.5.63](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.63)
+- `/mnemon` follows the profile language, and new skill suggestions use the selected language. When the Mnemon Native CLI crashes, Memory Spaces reports which executable ran and shows the exit reason. [v0.5.62](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.62)
+- DSH 0.2.3-alpha.3 PTC sessions use the memory tools their session allows. Read-only sessions skip write reviews. Mnemon explains when DSH forbids a required confirmation, and other memory Sources keep working when a Documents workspace disappears. [v0.5.61](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.61)
+- Skill drafts with attachments get clearer recovery instructions when the model submits malformed JSON. The same subagent can resubmit its result once. [v0.5.60](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.60)
+- Workspaces with trailing spaces retain their paths, interrupted background sessions are archived after a restart, and processed skill suggestions can be deleted from the Evolution tab. [v0.5.59](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.59)
+- [v0.5.58](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.58) · Automatic Git backups use the last sync time after a restart. The settings page retries transient read failures and shows the reason if it still cannot load.
+- [v0.5.57](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.57) · Reduces the Starter browser bundle while keeping all eight settings languages and the standalone Memory Spaces workbench translations.
+- [v0.5.56](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.56) · Uses DSH tooltips across the Mnemon Web UI and gives Runtime memory calls actionable missing-field errors.
+- [v0.5.55](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.55) · Shrinks browser bundles, lets idle review wait up to 24 hours, and keeps frozen session snapshots stable across routine changes to Project Documents and Memory Spaces.
+- [v0.5.51](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.51): independent global sharing for Project Documents and Memory Spaces, optional BM25 index recall, and idle-review stability fixes.
+- [v0.5.50](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.50): reorganized settings hierarchy, improved narrow-window layouts and Memory Spaces graph rendering, and fewer repeated reads in Skills.
+- [v0.5.49](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.49): on-demand memory recall, silent managed idle reviews on DSH 0.2.2-rc.5, and watermark retry recovery.
+- [v0.5.48](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.48): optional strategy activation and Cordis root compatibility fixes, quieter background tasks, and optional 3D memory overview.
 
-Guides describe the current release. Screenshots and recordings come from the [v0.5.19 gallery](../assets/webui-v0.5.19/README.md), and the installation steps from the [installation gallery](../assets/install-v0.5.19/README.md); dated PR records establish only their named revisions and environments. Internal Host RPCs are not an external plugin SDK.
+[Changelog](../../CHANGELOG.md) · [Release history](./releases/README.md) · [Roadmap](./roadmap.md)
+
+Guides describe the current release. Product media lives under [docs/assets](../assets/README.md) ([WebUI](../assets/webui/README.md), [Skills](../assets/skills/README.md), [Installation](../assets/install/README.md)). Internal Host RPCs are not an external plugin SDK.
