@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,7 +7,7 @@ import type { MemoryMutationCompletion } from 'dsh-mnemon/contracts'
 import { memoryInputInteger as integer } from 'dsh-mnemon/extension-sdk'
 import type { ResolvedMemorySpacesConfig as ResolvedConfig } from './config.ts'
 import { MemorySpaceRegistry, validateMemorySpaceId } from './memory-spaces.ts'
-import type { MnemonRunner } from './runner.ts'
+import { MnemonCliError, type MnemonRunner } from './runner.ts'
 import { finalizeLlmPlacement, prepareMemoryPlacement, rulesOnlyPlacement } from './provider-placement.ts'
 import { EMPTY_MEMORY_PROVIDER_CATALOG, MemoryProviderCatalog } from './providers/catalog.ts'
 import { type MemoryProviderAdapter, type ProviderSpaceStatus, type ProviderSearchResult } from './providers/adapter.ts'
@@ -16,6 +16,7 @@ import { lexicalRequiredMatchCount, lexicalSearchTokens, lexicalTokenMatchCount 
 import { ENTITY_INDEX_LIST_LIMIT, ENTITY_RAIL_LIMIT, buildSpaceEntityIndex, memoriesWithEntity, mergeEntityCounts, type SpaceEntityIndex } from './entity-index.ts'
 import {
   applyRecallQualityPolicy,
+  isBuiltinRecallQualityPolicy,
   prepareRecallQualityPolicy,
   recallQualityPolicies,
   type EvaluatedRecallQualityCandidate,
@@ -28,31 +29,33 @@ import {
   CATEGORIES,
   EDGE_TYPES,
   INTENTS,
+  NATIVE_PROVIDER_ID,
   SOURCES,
+  isNativeProvider,
   normalizeEntityKey,
-  type Category,
   type CreateMemorySpaceRequest,
   type EdgeType,
   type EntityMemoriesView,
   type EntityRelatedView,
   type EntityView,
   type Insight,
-  type Intent,
   type LlmMemoryPlacementSelection,
   type MemorySpace,
   type MemorySpaceCatalog,
-  type MemorySpaceStats,
   type MemorySpaceMetadataSample,
   type MemorySpaceMetadataUpdate,
+  type MemorySpaceRediscovery,
+  type MemorySpaceRediscoveryResult,
   type MemorySpaceView,
   type MemoryGraphEdge,
   type MemoryGraphNode,
   type MemoryGraphSnapshot,
   type MemoryListRequest,
   type MemoryListView,
+  type MnemonEmbeddingFill,
+  type MnemonEmbeddingSpaceStatus,
   type MnemonEmbeddingStatus,
   type MemoryPlacementDecision,
-  type MemoryProviderDescriptor,
   type MemoryReadMode,
   type MemoryReadSource,
   type MemoryReadStatus,
@@ -60,7 +63,6 @@ import {
   type RememberRequest,
   type RecallQualityStats,
   type SearchRequest,
-  type Source,
   type UpdateMemorySpaceRequest,
   type MemorySpacesStatus as StatusView,
 } from './contracts.ts'
@@ -70,11 +72,6 @@ interface PreparedRemember {
   request: RememberRequest
 }
 
-/**
- * Providers whose native search is a single bounded request while their browse
- * projection fans out to multiple resources or collections. Prefer search for
- * metadata sampling so AI maintenance never pays for a detailed projection.
- */
 const METADATA_SEARCH_FIRST_PROVIDERS = new Set<MemorySpace['provider']['id']>([
   'openviking',
   'supermemory',
@@ -95,23 +92,30 @@ function number(value: JsonValue | undefined): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
-function stringArray(value: JsonValue | undefined): string[] | undefined {
-  if (!Array.isArray(value)) return undefined
-  return value.filter((entry): entry is string => typeof entry === 'string')
-}
-
-/**
- * How long a selection reuses the Provider health its index was checked with.
- * The rail always checks again; a write through this Source drops both at once.
- */
 const ENTITY_SELECTION_STATUS_REUSE_MS = 10_000
-/** How long an index that statistics cannot check is reused; a write through this Source still drops it. */
 const ENTITY_INDEX_UNCHECKED_REUSE_MS = 10_000
+
+export const MEMORY_SPACES_REDISCOVERY_PROVIDER_TIMEOUT_MS = 30_000
+export const MAX_REMEMBER_CONTENT_LENGTH = 8 * 1024
+
+const rediscoveries = new Map<string, { running?: Promise<MemorySpaceRediscovery>; last?: MemorySpaceRediscovery }>()
+const activeServiceCounts = new Map<string, number>()
+
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    work.catch(() => {})
+    return Promise.reject(signal.reason)
+  }
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason)
+    signal.addEventListener('abort', abort, { once: true })
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
+  })
+}
 
 interface EntityIndexRead {
   byBody: Map<string, SpaceEntityIndex>
   indexes: SpaceEntityIndex[]
-  /** Healthy entity spaces related recall can query, indexed or query-only. */
   readable: MemorySpace[]
   sources: MemoryReadSource[]
   complete: boolean
@@ -119,7 +123,6 @@ interface EntityIndexRead {
 
 interface CachedEntityIndex {
   fingerprint: string | undefined
-  /** When the read finished; undefined while it runs. */
   settledAt: number | undefined
   index: Promise<SpaceEntityIndex>
 }
@@ -134,11 +137,6 @@ function memoryKey(memoryBodyId: string, id: string): string {
   return `${memoryBodyId}\u0000${id}`
 }
 
-/**
- * What must stay the same for a space's entity index to stay valid: its
- * Provider statistics (Mnemon counts every write in its operation log) and the
- * Source's own record of the space. Without statistics it cannot be checked.
- */
 function entityIndexFingerprint(body: MemorySpace, status: ProviderSpaceStatus): string | undefined {
   const stats = status.stats
   if (stats === undefined) return undefined
@@ -183,11 +181,6 @@ function normalizedExactText(value: string): string {
     .replace(/\s+/gu, '')
 }
 
-/**
- * Extract only high-information lexical values that a semantic paraphrase
- * should not be allowed to erase. This is a deterministic fallback inside an
- * already-authorized search, not another Recall trigger or model decision.
- */
 function exactSearchAnchorPlan(query: string): NativeSearchRecoveryPlan | undefined {
   const anchors = [...new Set([...query.matchAll(EXACT_SEARCH_ANCHOR)].map(match => normalizedExactText(match[0])))]
     .slice(0, MAX_EXACT_SEARCH_ANCHORS)
@@ -236,7 +229,6 @@ function mergeRecoveryResults(
   }).slice(0, limit)
 }
 
-/** Put query-covering evidence first before the smaller model envelope runs. */
 function prioritizeRecoveryEvidence(
   selected: readonly EvaluatedRecallQualityCandidate[],
   plan: NativeSearchRecoveryPlan,
@@ -312,7 +304,6 @@ const PENDING_MUTATION_STATES = new Set([
 const FAILED_MUTATION_STATES = new Set(['canceled', 'cancelled', 'error', 'failed'])
 const COMMITTED_MUTATION_COUNTS = ['created', 'deleted', 'edges_inserted', 'imported', 'removed', 'stored', 'updated'] as const
 
-/** Source-private translation of Provider receipts; Core does not interpret Provider payloads. */
 export function mutationResultCompletion(result: unknown): MemoryMutationCompletion {
   if (typeof result !== 'object' || result === null || Array.isArray(result)) return 'unknown'
   const value = result as Record<string, unknown>
@@ -327,7 +318,6 @@ export function mutationResultCompletion(result: unknown): MemoryMutationComplet
   if (states.some(state => PENDING_MUTATION_STATES.has(state))) return 'accepted'
   if (value.committed === false || value.durable === false || states.includes('skipped')) return 'unknown'
   if (value.committed === true || value.durable === true || states.some(state => COMMITTED_MUTATION_STATES.has(state)) || changed) return 'committed'
-  // A successful HTTP request or an id alone does not prove memory persistence.
   return 'unknown'
 }
 
@@ -335,22 +325,52 @@ export function mutationResultCommitted(result: unknown): boolean {
   return mutationResultCompletion(result) === 'committed'
 }
 
+function embeddingCounts(value: JsonValue, requireModelProbe = false): MnemonEmbeddingStatus {
+  const output = record(value)
+  const available = requireModelProbe ? output?.embedding_available : output?.embedding_available ?? output?.ollama_available
+  const model = text(output?.model)?.trim()
+  const protocol = text(output?.protocol)?.trim()
+  const totalInsights = number(output?.total_insights)
+  const embedded = number(output?.embedded)
+  const coverage = text(output?.coverage)?.trim()
+  if (typeof available !== 'boolean'
+    || model === undefined || model === '' || model.length > 200 || /[\u0000-\u001f\u007f]/u.test(model)
+    || !Number.isInteger(totalInsights) || totalInsights! < 0
+    || !Number.isInteger(embedded) || embedded! < 0 || embedded! > totalInsights!
+    || coverage === undefined || !/^(?:100|\d{1,2})%$/u.test(coverage)) {
+    throw new Error('mnemon embed --status returned an invalid response')
+  }
+  const validProtocol = protocol !== undefined && protocol.length <= 32 && !/[\u0000-\u001f\u007f]/u.test(protocol)
+  return { available, model, totalInsights: totalInsights!, embedded: embedded!, coverage, ...(validProtocol ? { protocol } : {}) }
+}
+
+const EMBED_FILL_BUDGET_MS = 60_000
+const EMBED_FILL_STEP_MS = 10_000
+
+function coveragePercent(embedded: number, total: number): string {
+  return total === 0 ? '0%' : `${Math.floor(embedded * 100 / total)}%`
+}
+
+function cliReason(error: unknown): string {
+  const detail = error instanceof Error ? error.message : String(error)
+  return /\bError: ([^\n]+)/u.exec(detail)?.[1]?.trim() ?? detail.split('\n')[0]!.trim()
+}
+
+function cliFailure(error: unknown, reason: MnemonCliError['reason']): boolean {
+  return error instanceof MnemonCliError && error.reason === reason
+}
+
 export class MemorySpacesService {
   readonly memorySpaces: MemorySpaceRegistry
   private readonly providers: Map<MemorySpace['provider']['id'], MemoryProviderAdapter>
   private readonly recallQualityPolicy: RecallQualityPolicy
   private spacesInFlight: Promise<MemorySpaceCatalog> | undefined
-  /** One entity index per active entity space, valid while its fingerprint holds. */
   private readonly entityIndexCache = new Map<string, CachedEntityIndex>()
-  /** settledAt stays undefined while the read runs, which every caller shares. */
   private readonly entityStatusCache = new Map<string, { settledAt: number | undefined; status: Promise<ProviderSpaceStatus> }>()
-  /** The related read each page view is waiting for; a newer selection cancels the older one. */
   private readonly entityRelatedViews = new Map<string, AbortController>()
   private providersDisposed = false
-  /** The CLI version a full status last read, and the binary it read it from. */
   private cliVersion: { binary: string; version: string } | undefined
 
-  /** The CLI binary as the file system has it; another value after an update replaces it. */
   private cliBinary(): string | undefined {
     try {
       const stat = statSync(this.runner.command)
@@ -367,19 +387,19 @@ export class MemorySpacesService {
     return descriptor.typeId ?? descriptor.id
   }
 
-  private isNativeProvider(providerId: string): boolean {
-    return this.providerTypeId(providerId) === 'mnemon-native'
+  private isNativeProviderId(providerId: string): boolean {
+    return this.providerTypeId(providerId) === NATIVE_PROVIDER_ID
   }
 
   private isNativeSpace(body: MemorySpace): boolean {
-    return (body.provider.typeId ?? body.provider.id) === 'mnemon-native'
+    return isNativeProvider(body.provider)
   }
 
   constructor(
     readonly runner: MnemonRunner,
     readonly config: ResolvedConfig,
     memorySpaces?: MemorySpaceRegistry,
-    private readonly recallQualityPolicyRegistry: RecallQualityPolicyRegistry = recallQualityPolicies,
+    recallQualityPolicyRegistry: RecallQualityPolicyRegistry = recallQualityPolicies,
     providerAdapterRegistry: MemoryProviderAdapterRegistry = new MemoryProviderAdapterRegistry(),
     private readonly providerCatalog: MemoryProviderCatalog = EMPTY_MEMORY_PROVIDER_CATALOG,
   ) {
@@ -388,12 +408,22 @@ export class MemorySpacesService {
       : providerCatalog === EMPTY_MEMORY_PROVIDER_CATALOG ? memorySpaces : memorySpaces.withProviderCatalog(providerCatalog)
     this.recallQualityPolicy = recallQualityPolicyRegistry.resolve(config.recallQuality.policy)
     this.providers = providerAdapterRegistry.create({ memorySpaces: this.memorySpaces, memoryBodies: this.memorySpaces, config: this.config, nativeRunner: this.runner })
+    const registryKey = this.memorySpaces.providerRegistryPath
+    activeServiceCounts.set(registryKey, (activeServiceCounts.get(registryKey) ?? 0) + 1)
   }
 
-  /** Release clients owned by one composable Memory Spaces generation. */
   async dispose(): Promise<void> {
     if (this.providersDisposed) return
     this.providersDisposed = true
+    const registryKey = this.memorySpaces.providerRegistryPath
+    const remaining = (activeServiceCounts.get(registryKey) ?? 1) - 1
+    if (remaining <= 0) {
+      activeServiceCounts.delete(registryKey)
+      const entry = rediscoveries.get(registryKey)
+      if (entry?.running === undefined) rediscoveries.delete(registryKey)
+    } else {
+      activeServiceCounts.set(registryKey, remaining)
+    }
     const failures: unknown[] = []
     for (const provider of [...this.providers.values()].reverse()) {
       try {
@@ -418,13 +448,12 @@ export class MemorySpacesService {
     }
   }
 
-  /** Coalesce simultaneous Status/Memory-page probes without caching mutations. */
   private async collectSpaces(signal?: AbortSignal): Promise<MemorySpaceCatalog> {
     const directory = this.spaceDirectory()
     const items: MemorySpaceView[] = await Promise.all(directory.items.map(async body => {
       let status: ProviderSpaceStatus
       const providerEnabled = body.providerEnabled !== false
-      if (!providerEnabled) status = { healthy: false, error: `${body.provider.label} is disabled on the dsh-mnemon page under Plugins` }
+      if (!providerEnabled) status = { healthy: false, error: `${body.provider.label} is disabled on the DSH Mnemon page under Plugins` }
       else try { status = await this.providerFor(body).status(body, signal) } catch (error) {
           status = { healthy: false, error: error instanceof Error ? error.message : String(error) }
       }
@@ -439,25 +468,35 @@ export class MemorySpacesService {
     }
   }
 
-  /** Return the control-plane directory without waiting for provider I/O. */
-  spaceDirectory(): MemorySpaceCatalog {
+  private metadataSnapshot() {
+    const spaces = this.memorySpaces.list()
+    const providerServices = this.memorySpaces.providerServices().items
+    const commandFound = this.runner.commandFound
     const mnemonDefaultStore = this.runner.persistedStore()
-    const all = this.memorySpaces.list()
-    const enabled = new Set(this.memorySpaces.providerServices().items.filter(service => service.enabled).map(service => service.providerId))
-    const items: MemorySpaceView[] = all.map(body => {
+    return { spaces, providerServices, commandFound, mnemonDefaultStore }
+  }
+
+  private buildSpaceDirectory(snapshot: ReturnType<MemorySpacesService['metadataSnapshot']>): MemorySpaceCatalog {
+    const { spaces, providerServices, commandFound, mnemonDefaultStore } = snapshot
+    const enabled = new Set(providerServices.filter(service => service.enabled).map(service => service.providerId))
+    const items: MemorySpaceView[] = spaces.map(body => {
       const nativeProvider = this.isNativeSpace(body)
       const providerEnabled = nativeProvider || enabled.has(body.provider.id)
       return { ...body, providerEnabled, mnemonDefault: nativeProvider && body.id === mnemonDefaultStore, healthy: false, statusLoading: true }
     })
+    const defaultProviderId = this.config.persistenceStrategy.providerDefaulted === true
+      ? (this.providerCatalog.providers.find(provider => isNativeProvider(provider) && commandFound)
+        ?? this.providerCatalog.providers.find(provider => !isNativeProvider(provider) && enabled.has(provider.id)))?.id
+      : this.config.persistenceStrategy.providerId
     return {
       items,
       providers: this.providerCatalog.providers.map(provider => ({
         ...provider,
-        serviceConfigured: (provider.typeId ?? provider.id) === 'mnemon-native' ? this.runner.commandFound : enabled.has(provider.id),
+        serviceConfigured: isNativeProvider(provider) ? commandFound : enabled.has(provider.id),
       })),
       persistenceStrategy: {
         mode: this.config.persistenceStrategy.mode,
-        providerId: this.persistenceProviderId() ?? this.config.persistenceStrategy.providerId,
+        providerId: defaultProviderId ?? this.config.persistenceStrategy.providerId,
         prompt: this.config.persistenceStrategy.prompt,
         rules: { ...this.config.persistenceStrategy.rules },
       },
@@ -465,20 +504,29 @@ export class MemorySpacesService {
       activeCount: items.filter(body => body.active && body.providerEnabled !== false).length,
       directory: this.memorySpaces.directory,
       generatedAt: new Date().toISOString(),
+      rediscovery: this.rediscoveryState(),
     }
   }
 
-  /** Stable, secret-free checkpoint for the projected Memory Space authority. */
+  spaceDirectory(): MemorySpaceCatalog {
+    return this.buildSpaceDirectory(this.metadataSnapshot())
+  }
+
+  private rediscoveryState(): NonNullable<MemorySpaceCatalog['rediscovery']> {
+    const entry = rediscoveries.get(this.memorySpaces.providerRegistryPath)
+    return { running: entry?.running !== undefined, ...(entry?.last === undefined ? {} : { last: entry.last }) }
+  }
+
   memoryRevision(): string {
     return this.memoryState().revision
   }
 
-  /** One local metadata observation supplies membership and its revision. */
-  memoryState(): { all: MemorySpace[]; active: MemorySpace[]; revision: string } {
+  memoryState(): { all: MemorySpace[]; active: MemorySpace[]; providerReady: boolean; revision: string } {
     const all = this.memorySpaces.list()
     const serviceItems = this.memorySpaces.providerServices().items
     const enabled = new Set(serviceItems.filter(service => service.enabled).map(service => service.providerId))
-    const active = all.filter(body => body.active && (this.isNativeSpace(body) || enabled.has(body.provider.id)))
+    const commandFound = this.runner.commandFound
+    const active = all.filter(body => body.active && (this.isNativeSpace(body) ? commandFound : enabled.has(body.provider.id)))
       .sort((left, right) => left.id.localeCompare(right.id))
     const spaces = [...all]
       .sort((left, right) => left.id.localeCompare(right.id))
@@ -494,17 +542,18 @@ export class MemorySpacesService {
     const services = serviceItems
       .map(service => ({ providerId: service.providerId, enabled: service.enabled, configured: service.configured }))
       .sort((left, right) => left.providerId.localeCompare(right.providerId))
-    return { all, active, revision: createHash('sha256').update(JSON.stringify({ bodies: spaces, services })).digest('hex') }
+    const providerReady = this.providerCatalog.providers.some(provider => isNativeProvider(provider) ? commandFound : enabled.has(provider.id))
+    const revision = createHash('sha256').update(JSON.stringify({ bodies: spaces, services, ...(commandFound ? {} : { nativeUnavailable: true }) })).digest('hex')
+    return { all, active, providerReady, revision }
   }
 
-  /** Return a usable system snapshot without waiting for any Provider I/O. */
   statusSummary(): StatusView {
-    const catalog = this.spaceDirectory()
-    // Reuse the version a full status read while the same binary is installed.
+    const snapshot = this.metadataSnapshot()
+    const catalog = this.buildSpaceDirectory(snapshot)
     const version = this.cliVersion !== undefined && this.cliBinary() === this.cliVersion.binary ? this.cliVersion.version : undefined
     const active = catalog.items.filter(body => body.active && body.providerEnabled !== false)
     const dshActiveStores = active.map(body => body.id)
-    const providerServices = this.memorySpaces.providerServices().items.map(service => {
+    const providerServices = snapshot.providerServices.map(service => {
       const descriptor = this.providerCatalog.descriptor(service.providerId)
       const spaces = catalog.items.filter(body => body.provider.id === service.providerId)
       const activeSpaces = spaces.filter(body => body.active && body.providerEnabled !== false)
@@ -520,19 +569,18 @@ export class MemorySpacesService {
       }
     })
     return {
-      // Provider availability is projected below and must never make the
-      // dsh-mnemon engine itself appear disconnected.
       healthy: true,
       cliPath: this.runner.command,
-      commandFound: this.runner.commandFound,
+      commandFound: snapshot.commandFound,
       dataDir: this.runner.effectiveDataDir(),
       store: dshActiveStores.join(', ') || 'none',
-      mnemonDefaultStore: this.runner.persistedStore(),
+      mnemonDefaultStore: snapshot.mnemonDefaultStore,
       dshActiveStores,
       writeEnabled: this.config.writeEnabled,
       timeoutMs: this.config.timeoutMs,
       defaultRecallLimit: this.config.defaultRecallLimit,
       recallQuality: this.config.recallQuality,
+      embeddingManaged: this.config.embedding.enabled,
       memoryBodyDirectory: catalog.directory,
       memoryBodies: catalog.items,
       providerServices,
@@ -540,37 +588,87 @@ export class MemorySpacesService {
     }
   }
 
-  /** Probe the effective Mnemon embedding runtime and its default Store coverage. */
   async embeddingStatus(signal?: AbortSignal): Promise<MnemonEmbeddingStatus> {
-    const output = record(await this.runner.runJson(
-      ['embed', '--status'],
-      signal === undefined ? {} : { signal },
-    ))
-    // Mnemon ≥ 0.3.x reports `embedding_available`; `ollama_available` is the
-    // legacy alias kept for older binaries.
-    const available = output?.embedding_available ?? output?.ollama_available
-    const model = text(output?.model)?.trim()
-    // Mnemon ≥ 0.3.x may report the endpoint protocol it resolved; older binaries
-    // omit the field, so a missing or malformed value is dropped instead of
-    // failing the whole status probe.
-    const protocol = text(output?.protocol)?.trim()
-    const totalInsights = number(output?.total_insights)
-    const embedded = number(output?.embedded)
-    const coverage = text(output?.coverage)?.trim()
-    if (typeof available !== 'boolean'
-      || model === undefined || model === '' || model.length > 200 || /[\u0000-\u001f\u007f]/u.test(model)
-      || !Number.isInteger(totalInsights) || totalInsights! < 0
-      || !Number.isInteger(embedded) || embedded! < 0 || embedded! > totalInsights!
-      || coverage === undefined || !/^(?:100|\d{1,2})%$/u.test(coverage)) {
-      throw new Error('mnemon embed --status returned an invalid response')
+    const version = (await this.runner.runText(['--version'], { globalFlags: false, ...(signal === undefined ? {} : { signal }) })).trim()
+    const match = /^(?:mnemon version\s+)?v?(\d+)\.(\d+)\.(\d+)(?:\+[0-9A-Za-z.-]+)?$/u.exec(version)
+    const parts = match?.slice(1).map(Number)
+    if (parts === undefined || !parts.every(Number.isSafeInteger)
+      || !(parts[0]! > 0 || parts[1]! > 2 || (parts[1] === 2 && parts[2]! >= 13))) {
+      throw new Error('Embedding model checks require Mnemon CLI 0.2.13 or newer. Update the configured CLI and test again.')
     }
-    const validProtocol = protocol !== undefined && protocol.length <= 32 && !/[\u0000-\u001f\u007f]/u.test(protocol)
-    return { available, model, totalInsights: totalInsights!, embedded: embedded!, coverage, ...(validProtocol ? { protocol } : {}) }
+    const native = this.memorySpaces.list().filter(body => this.isNativeSpace(body) && existsSync(body.dbPath))
+    let runtime: MnemonEmbeddingStatus | undefined
+    const spaces: MnemonEmbeddingSpaceStatus[] = []
+    for (const body of native) {
+      const space = { memoryBodyId: body.id, name: body.name, active: body.active }
+      try {
+        const counts = embeddingCounts(await this.runner.runJson(['embed', '--status'], { store: body.id, database: body.dbPath, ...(signal === undefined ? {} : { signal }) }), true)
+        runtime ??= counts
+        spaces.push({ ...space, totalInsights: counts.totalInsights, embedded: counts.embedded, coverage: coveragePercent(counts.embedded, counts.totalInsights) })
+      } catch (error) {
+        if (signal?.aborted === true) throw error
+        if (cliFailure(error, 'no-database')) continue
+        spaces.push({ ...space, totalInsights: 0, embedded: 0, coverage: '0%', error: cliReason(error) })
+      }
+    }
+    runtime ??= await this.embeddingRuntime(signal)
+    const counted = spaces.filter(space => space.error === undefined)
+    const totalInsights = counted.reduce((sum, space) => sum + space.totalInsights, 0)
+    const embedded = counted.reduce((sum, space) => sum + space.embedded, 0)
+    return { ...runtime, totalInsights, embedded, coverage: coveragePercent(embedded, totalInsights), spaces }
+  }
+
+  private async embeddingRuntime(signal?: AbortSignal): Promise<MnemonEmbeddingStatus> {
+    const directory = mkdtempSync(join(tmpdir(), 'dsh-mnemon-embedding-'))
+    try {
+      return embeddingCounts(await this.runner.runJson(['--data-dir', directory, 'embed', '--status'], { globalFlags: false, ...(signal === undefined ? {} : { signal }) }), true)
+    } catch (error) {
+      throw new Error(cliReason(error), { cause: error })
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  }
+
+  async embedMissing(memoryBodyId: string, signal?: AbortSignal): Promise<MnemonEmbeddingFill> {
+    this.assertWritable()
+    const body = this.memorySpaces.get(validateMemorySpaceId(memoryBodyId))
+    if (!this.isNativeSpace(body)) throw new Error(`${body.provider.label} keeps no Mnemon vectors to fill in`)
+    const options = { store: body.id, database: body.dbPath, ...(signal === undefined ? {} : { signal }) }
+    const failed = (error: unknown): Error => new Error(cliFailure(error, 'no-database') ? `Memory Space ${body.name} has no database` : cliReason(error), { cause: error })
+    const count = async (): Promise<MnemonEmbeddingStatus> => {
+      try {
+        return embeddingCounts(await this.runner.runJson(['embed', '--status'], options))
+      } catch (error) {
+        throw failed(error)
+      }
+    }
+    const step = Math.min(this.config.timeoutMs, EMBED_FILL_STEP_MS)
+    const deadline = Date.now() + EMBED_FILL_BUDGET_MS
+    const first = await count()
+    let last = first
+    let stopped: MnemonEmbeddingFill['stopped']
+    while (last.embedded < last.totalInsights) {
+      if (Date.now() + step > deadline) { stopped = 'time'; break }
+      try {
+        await this.runner.runText(['embed', '--all'], { ...options, timeoutMs: step })
+      } catch (error) {
+        if (!cliFailure(error, 'timeout')) throw failed(error)
+      }
+      const next = await count()
+      const progressed = next.embedded > last.embedded
+      last = next
+      if (!progressed) { stopped = 'refused'; break }
+    }
+    const remaining = last.totalInsights - last.embedded
+    return {
+      memoryBodyId: body.id, filled: Math.max(0, last.embedded - first.embedded), remaining, model: last.model,
+      ...(remaining > 0 && stopped !== undefined ? { stopped } : {}),
+    }
   }
 
   async status(signal?: AbortSignal): Promise<StatusView> {
-    // Mnemon Native reports a version once its CLI is installed or one of its spaces exists.
-    const nativeInUse = this.runner.commandFound || this.memorySpaces.list().some(body => this.isNativeSpace(body))
+    const initialCommandFound = this.runner.commandFound
+    const nativeInUse = initialCommandFound || this.memorySpaces.list().some(body => this.isNativeSpace(body))
     let versionError: unknown
     const [catalog, rawVersion] = await Promise.all([
       this.spaces(signal),
@@ -581,9 +679,10 @@ export class MemorySpacesService {
           })
         : Promise.resolve(undefined),
     ])
+    const snapshot = this.metadataSnapshot()
     const active = catalog.items.filter(body => body.active && body.providerEnabled !== false)
     const dshActiveStores = active.map(body => body.id)
-    const providerServices = this.memorySpaces.providerServices().items.map(service => {
+    const providerServices = snapshot.providerServices.map(service => {
       const descriptor = this.providerCatalog.descriptor(service.providerId)
       const spaces = catalog.items.filter(body => body.provider.id === service.providerId)
       const activeSpaces = spaces.filter(body => body.active && body.providerEnabled !== false)
@@ -609,15 +708,16 @@ export class MemorySpacesService {
     })
     const base = {
       cliPath: this.runner.command,
-      commandFound: this.runner.commandFound,
+      commandFound: snapshot.commandFound,
       dataDir: this.runner.effectiveDataDir(),
       store: dshActiveStores.join(', ') || 'none',
-      mnemonDefaultStore: this.runner.persistedStore(),
+      mnemonDefaultStore: snapshot.mnemonDefaultStore,
       dshActiveStores,
       writeEnabled: this.config.writeEnabled,
       timeoutMs: this.config.timeoutMs,
       defaultRecallLimit: this.config.defaultRecallLimit,
       recallQuality: this.config.recallQuality,
+      embeddingManaged: this.config.embedding.enabled,
       memoryBodyDirectory: catalog.directory,
       memoryBodies: catalog.items,
       providerServices,
@@ -643,7 +743,6 @@ export class MemorySpacesService {
         topEntities: [...topEntities].map(([entity, count]) => ({ entity, count })).sort((left, right) => right.count - left.count),
         ...(active.length === 1 ? { dbPath: active[0]!.dbPath } : {}),
       }
-      // A missing or failing Mnemon CLI affects only its own spaces; other providers keep their stats.
       const errors = [
         ...(versionError === undefined ? [] : [versionError instanceof Error ? versionError.message : String(versionError)]),
         ...active.filter(body => !body.healthy).map(body => `${body.name}: ${body.error ?? 'unavailable'}`),
@@ -664,10 +763,8 @@ export class MemorySpacesService {
     const body = this.memorySpaces.list().find(candidate => candidate.id === id)
     if (body === undefined) throw new Error(`unknown memory space: ${id}`)
     if (!this.isNativeSpace(body)) {
-      if (!this.memorySpaces.providerServiceEnabled(body.provider.id)) throw new Error(`${body.provider.label} is disabled on the dsh-mnemon page under Plugins`)
+      if (!this.memorySpaces.providerServiceEnabled(body.provider.id)) throw new Error(`${body.provider.label} is disabled on the DSH Mnemon page under Plugins`)
     }
-    // Card-level reconnect is deliberately scoped to this projected namespace.
-    // Whole-service discovery only runs when its service is enabled or saved.
     const provider = this.providerFor(body)
     provider.invalidateStatus?.(body.id)
     this.invalidateEntityIndex(body.id)
@@ -680,7 +777,6 @@ export class MemorySpacesService {
     }
   }
 
-  /** exclude: memoryKey()s to leave out before the quality policy selects. */
   async search(request: SearchRequest, signal?: AbortSignal, options: { exclude?: ReadonlySet<string> } = {}): Promise<{ query: string; mode: string; results: Insight[]; hint?: string; sources: MemoryReadSource[] }> {
     const query = required(request.query, 'query', 2000)
     const limit = integer(request.limit, this.config.defaultRecallLimit, 1, 50)
@@ -698,6 +794,7 @@ export class MemorySpacesService {
       ...(category === undefined ? {} : { category }),
       ...(source === undefined ? {} : { source }),
       ...(intent === undefined ? {} : { intent }),
+      ...(request.inspect === true ? { inspect: true } : {}),
     }
     let batches = await Promise.all(spaces.map(async body => {
       if (!body.provider.capabilities.search) {
@@ -726,26 +823,41 @@ export class MemorySpacesService {
     const recoveryPlan = mode === 'smart' && category === undefined && source === undefined && intent === undefined
       ? exactSearchAnchorPlan(query) ?? lexicalSearchRecoveryPlan(query)
       : undefined
+    const builtinPolicy = isBuiltinRecallQualityPolicy(preparedPolicy.policy)
+    const heterogeneous = new Set(spaces.map(body => body.provider.id)).size > 1
     const evaluate = (selectedBatches: typeof batches) => {
       const candidates: RecallQualityCandidate[] = []
       const hints: string[] = []
-      for (const [bodyOrder, { body, result }] of selectedBatches.entries()) {
+      let hasProviderNative = false
+      for (let bodyOrder = 0; bodyOrder < selectedBatches.length; bodyOrder += 1) {
+        const { body, result } = selectedBatches[bodyOrder]!
         const scoreSemantics = this.providerFor(body).scoreSemantics
+        if (scoreSemantics?.kind === 'provider-native') hasProviderNative = true
         const entries = options.exclude === undefined ? result.results : result.results.filter(entry => !options.exclude!.has(memoryKey(body.id, entry.id)))
-        candidates.push(...entries.map((entry, index) => ({
-          insight: this.annotate(entry, body),
-          memoryBodyId: body.id,
-          providerId: body.provider.id,
-          providerRank: index + 1,
-          bodyOrder,
-          ...(scoreSemantics === undefined ? {} : { scoreSemantics }),
-        })))
+        for (let index = 0; index < entries.length; index += 1) {
+          const entry = entries[index]!
+          const providerRank = index + 1
+          let insight: Insight
+          if (builtinPolicy) {
+            insight = entry
+          } else {
+            insight = this.annotate(entry, body)
+            if (heterogeneous) insight.federatedScore = 1 / (60 + providerRank)
+          }
+          candidates.push({
+            insight,
+            memoryBodyId: body.id,
+            providerId: body.provider.id,
+            providerRank,
+            bodyOrder,
+            ...(scoreSemantics === undefined ? {} : { scoreSemantics }),
+          })
+        }
         if (result.hint !== undefined) hints.push(`${body.name}: ${result.hint}`)
       }
-      const heterogeneous = new Set(spaces.map(body => body.provider.id)).size > 1
-      if (heterogeneous) for (const candidate of candidates) candidate.insight.federatedScore = 1 / (60 + candidate.providerRank)
-      candidates.sort((left, right) => heterogeneous
-        ? (right.insight.federatedScore ?? 0) - (left.insight.federatedScore ?? 0) || left.bodyOrder - right.bodyOrder
+      const useProviderOrder = heterogeneous || hasProviderNative
+      candidates.sort((left, right) => useProviderOrder
+        ? left.providerRank - right.providerRank || left.bodyOrder - right.bodyOrder
         : (right.insight.score ?? 0) - (left.insight.score ?? 0))
       return { hints, quality: applyRecallQualityPolicy(preparedPolicy, candidates, qualityContext) }
     }
@@ -762,6 +874,7 @@ export class MemorySpacesService {
             query: recoveryPlan.query,
             mode: 'keyword',
             limit: Math.min(limit, preparedPolicy.candidateLimit),
+            ...(request.inspect === true ? { inspect: true } : {}),
           }, signal)
           const admitted = recovered.results.some(insight => recoveryMatchCount(insight.content, recoveryPlan) >= recoveryPlan.requiredMatches)
           const results = mergeRecoveryResults(batch.result.results, recovered.results, recoveryPlan, preparedPolicy.candidateLimit)
@@ -773,8 +886,6 @@ export class MemorySpacesService {
             },
           }
         } catch {
-          // Deterministic Native recovery is an optional local fallback. The original
-          // successful result remains authoritative if it is unavailable.
           return batch
         }
       }))
@@ -784,17 +895,15 @@ export class MemorySpacesService {
     const selected = recoveryPlan === undefined
       ? quality.selected
       : prioritizeRecoveryEvidence(quality.selected, recoveryPlan)
-    const qualityStats = new Map<string, RecallQualityStats>()
-    for (const { body } of batches) qualityStats.set(body.id, {
+    const statsByOrder: RecallQualityStats[] = batches.map(() => ({
       policyId: quality.policyId,
       ...(quality.fallbackFrom === undefined ? {} : { fallbackFrom: quality.fallbackFrom }),
       fetched: 0, retained: 0, selected: 0,
       droppedLowScore: 0, droppedNonPositiveScore: 0, droppedInvalidScore: 0,
       unscored: 0, unscaled: 0,
-    })
-    // Each candidate contributes once, rather than rescanning all candidates per space.
+    }))
     for (const { candidate, decision } of quality.evaluated) {
-      const stats = qualityStats.get(candidate.memoryBodyId)
+      const stats = statsByOrder[candidate.bodyOrder]
       if (stats === undefined) continue
       stats.fetched += 1
       if (decision.action === 'keep') stats.retained += 1
@@ -805,21 +914,29 @@ export class MemorySpacesService {
       }
       if (decision.reason === 'unscored') stats.unscored += 1
       if (decision.reason === 'unscaled-score') stats.unscaled += 1
+      if (decision.tier === 'ranked') stats.ranked = (stats.ranked ?? 0) + 1
+      if (decision.reason === 'out-of-range-score') stats.outOfRange = (stats.outOfRange ?? 0) + 1
     }
     for (const { candidate } of quality.selected) {
-      const stats = qualityStats.get(candidate.memoryBodyId)
+      const stats = statsByOrder[candidate.bodyOrder]
       if (stats !== undefined) stats.selected += 1
     }
     return {
       query,
       mode,
-      results: selected.map(({ candidate, decision }) => ({
-        ...candidate.insight,
-        relevanceTier: decision.tier,
-        ...(decision.normalizedScore === undefined ? {} : { normalizedScore: decision.normalizedScore }),
-      })),
-      sources: batches.map(batch => {
-        const stats = qualityStats.get(batch.body.id)!
+      results: selected.map(({ candidate, decision }) => {
+        const base = builtinPolicy
+          ? this.annotate(candidate.insight, batches[candidate.bodyOrder]!.body)
+          : candidate.insight
+        return {
+          ...base,
+          ...(builtinPolicy && heterogeneous ? { federatedScore: 1 / (60 + candidate.providerRank) } : {}),
+          relevanceTier: decision.tier,
+          ...(decision.normalizedScore === undefined ? {} : { normalizedScore: decision.normalizedScore }),
+        }
+      }),
+      sources: batches.map((batch, bodyOrder) => {
+        const stats = statsByOrder[bodyOrder]!
         if (batch.source.status === 'unavailable' || batch.source.status === 'unsupported') return { ...batch.source, quality: stats }
         return { ...batch.source, status: stats.retained === 0 ? 'empty' : 'ready', itemCount: stats.retained, quality: stats }
       }),
@@ -827,11 +944,6 @@ export class MemorySpacesService {
     }
   }
 
-  /**
-   * Read a deliberately small metadata sample through the cheapest useful path
-   * exposed by the owning Provider. This avoids federated ranking, graph
-   * expansion, and large browse projections before an LLM metadata pass.
-   */
   async metadataSample(memoryBodyId: string, signal?: AbortSignal): Promise<MemorySpaceMetadataSample> {
     const body = this.readSpaces([memoryBodyId])[0]!
     const provider = this.providerFor(body)
@@ -966,10 +1078,6 @@ export class MemorySpacesService {
     }
   }
 
-  /**
-   * The entities of the active spaces, each counted once per memory that
-   * carries it. With an entity, also the first page of those memories.
-   */
   async entities(entity?: string, limit?: number, signal?: AbortSignal): Promise<EntityView> {
     const selected = entity === undefined ? '' : entityName(entity)
     const read = await this.readEntityIndexes(signal, 0)
@@ -986,7 +1094,6 @@ export class MemorySpacesService {
     return { ...view, selected: page.entity, insights: page.items }
   }
 
-  /** One page of the memories that carry an entity, by importance and then recency. */
   async entityMemories(entity: string, offset?: number, limit?: number, signal?: AbortSignal): Promise<EntityMemoriesView> {
     const selected = entityName(entity)
     if (selected === '') throw new Error('entity is required')
@@ -994,15 +1101,9 @@ export class MemorySpacesService {
     return this.entityPage(read, selected, integer(offset, 0, 0, 1_000_000), integer(limit, 50, 1, 200))
   }
 
-  /**
-   * What recall relates to an entity, without the memories that carry it.
-   * Those are left out before the quality policy selects, so they cannot use up
-   * its places and leave the related list empty.
-   */
   async entityRelated(entity: string, limit?: number, signal?: AbortSignal, view?: string): Promise<EntityRelatedView> {
     const selected = entityName(entity)
     if (selected === '') throw new Error('entity is required')
-    // Recall queues behind the store lock; a view's newer selection should not wait for one it left.
     const superseding = view === undefined ? undefined : new AbortController()
     if (view !== undefined) {
       this.entityRelatedViews.get(view)?.abort(new Error('superseded by a newer entity selection'))
@@ -1018,7 +1119,7 @@ export class MemorySpacesService {
       const readableIds = read.readable.map(body => body.id)
       if (readableIds.length === 0) return { entity: display, items: [], sources: [] }
       const result = await this.search(
-        { query: selected, intent: 'ENTITY', limit: integer(limit, 20, 1, 50), memoryBodyIds: readableIds },
+        { query: selected, intent: 'ENTITY', limit: integer(limit, 20, 1, 50), memoryBodyIds: readableIds, inspect: true },
         combined,
         { exclude: carrying },
       )
@@ -1042,11 +1143,6 @@ export class MemorySpacesService {
     }
   }
 
-  /**
-   * One entity index per active space that has an entity index, read
-   * concurrently. A space keeps its index while its Provider statistics and
-   * metadata stay the same; a write through this Source drops it.
-   */
   private async readEntityIndexes(signal: AbortSignal | undefined, statusMaxAgeMs: number): Promise<EntityIndexRead> {
     signal?.throwIfAborted()
     const active = this.memorySpaces.active()
@@ -1060,7 +1156,6 @@ export class MemorySpacesService {
       if (!status.healthy) return { body, recall: false, source: readSource(body, 'entities', 'unavailable', 0, { hint: status.error ?? 'Provider unavailable.' }) }
       const recall = body.provider.capabilities.search
       if (this.providerFor(body).entityIndex === undefined && !body.provider.capabilities.browse) {
-        // Nothing to count from: its memories reach the page only through related recall.
         return { body, recall, source: readSource(body, 'query-only', 'query-required', 0, { hint: 'This provider can only be queried; its memories appear among related memories.' }) }
       }
       try {
@@ -1084,7 +1179,6 @@ export class MemorySpacesService {
     }
   }
 
-  /** Provider health for the entity reads: a read in flight is shared, a finished one reused for less than maxAgeMs. */
   private entitySpaceStatus(body: MemorySpace, maxAgeMs: number): Promise<ProviderSpaceStatus> {
     const recent = this.entityStatusCache.get(body.id)
     if (recent !== undefined && (recent.settledAt === undefined || Date.now() - recent.settledAt < maxAgeMs)) return recent.status
@@ -1103,7 +1197,6 @@ export class MemorySpacesService {
     const fingerprint = entityIndexFingerprint(body, status)
     const cached = this.entityIndexCache.get(body.id)
     if (cached !== undefined && cached.fingerprint === fingerprint) {
-      // Without statistics a finished index cannot be checked, so it is trusted only briefly.
       if (fingerprint !== undefined || cached.settledAt === undefined || Date.now() - cached.settledAt < ENTITY_INDEX_UNCHECKED_REUSE_MS) return cached.index
     }
     const entry: CachedEntityIndex = { fingerprint, settledAt: undefined, index: Promise.resolve(undefined as never) }
@@ -1128,7 +1221,6 @@ export class MemorySpacesService {
     return buildSpaceEntityIndex(listed.map(memory => this.entityMemory(memory, body)), listed.length, listed.length < ENTITY_INDEX_LIST_LIMIT)
   }
 
-  /** A listed memory, not a query result: no relevance fields. */
   private entityMemory(memory: Insight, body: MemorySpace): Insight {
     const {
       score: _score, normalizedScore: _normalized, relevanceTier: _tier, federatedScore: _federated,
@@ -1150,16 +1242,10 @@ export class MemorySpacesService {
     return this.annotateResult(result, prepared.body)
   }
 
-  /**
-   * Persist a host-authorized set of exact memories without involving a model
-   * in the data plane. Mnemon Native requests share one import per destination;
-   * other Providers retain their adapter-defined write semantics.
-   */
   async rememberMany(requests: readonly RememberRequest[], signal?: AbortSignal): Promise<JsonValue[]> {
     this.assertWritable()
-    // Preparation is synchronous. Share destination resolution only within this batch.
     const destinations = new Map<string, MemorySpace>()
-    const prepared = requests.map(request => this.prepareRemember(request, destinations))
+    const prepared = this.memorySpaces.withPinnedRefresh(() => requests.map(request => this.prepareRemember(request, destinations)))
     const results = new Array<JsonValue>(prepared.length)
     const groups = new Map<string, Array<PreparedRemember & { index: number }>>()
     for (const [index, entry] of prepared.entries()) {
@@ -1185,17 +1271,37 @@ export class MemorySpacesService {
           providerChanged ||= mutationResultCommitted(result)
         }
       }
-      const batched = new Set(batch)
-      for (const entry of group) {
-        if (batched.has(entry)) continue
-        const result = await provider.remember(body, entry.request, signal)
-        results[entry.index] = this.annotateResult(result, body)
-        providerChanged ||= mutationResultCommitted(result)
+      if (batch.length < group.length) {
+        const batched = batch.length === 0 ? undefined : new Set(batch)
+        for (const entry of group) {
+          if (batched?.has(entry) === true) continue
+          const result = await provider.remember(body, entry.request, signal)
+          results[entry.index] = this.annotateResult(result, body)
+          providerChanged ||= mutationResultCommitted(result)
+        }
       }
       this.activateAfterWrite(body, providerChanged)
     }
 
     return results
+  }
+
+  async locate(id: string, memoryBodyIds: readonly string[], signal?: AbortSignal): Promise<Insight[]> {
+    const exact = required(id, 'id', 2000)
+    const readable = new Map(this.memorySpaces.active()
+      .filter(body => this.isNativeSpace(body) || this.memorySpaces.isProviderEnabledCurrent(body.provider.id))
+      .map(body => [body.id, body]))
+    const targets = [...new Set(memoryBodyIds)].flatMap(memoryBodyId => {
+      const body = readable.get(memoryBodyId)
+      if (body === undefined) return []
+      const provider = this.providerFor(body)
+      return provider.get === undefined ? [] : [{ body, get: provider.get.bind(provider) }]
+    })
+    const results = await Promise.all(targets.map(async ({ body, get }) => {
+      const insight = await get(body, exact, signal)
+      return insight !== undefined && insight.id === exact ? this.annotate(insight, body) : undefined
+    }))
+    return results.filter((insight): insight is Insight => insight !== undefined)
   }
 
   async related(id: string, depth = 2, edge?: EdgeType, signal?: AbortSignal, memoryBodyId?: string): Promise<Insight[]> {
@@ -1248,11 +1354,6 @@ export class MemorySpacesService {
     return await this.memorySpaces.create(request, signal, placement)
   }
 
-  /**
-   * Create a Memory Space from the configured distillation policy. The model
-   * may choose only among candidates already filtered by the host; manual mode
-   * ignores model preference and always uses the configured fixed provider.
-   */
   async createSpaceForPersistence(
     body: { name: string; description: string },
     selection: LlmMemoryPlacementSelection | undefined,
@@ -1266,7 +1367,7 @@ export class MemorySpacesService {
       return this.createSpace({
         ...body,
         ...(providerId === undefined ? {} : { providerId }),
-        ...(providerId === undefined || this.isNativeProvider(providerId) || connection === undefined ? {} : { connection }),
+        ...(providerId === undefined || this.isNativeProviderId(providerId) || connection === undefined ? {} : { connection }),
       }, signal)
     }
 
@@ -1285,7 +1386,6 @@ export class MemorySpacesService {
     return this.createSpace(request, signal, decision)
   }
 
-  /** A chosen provider stays fixed; the built-in default follows whichever provider is ready. */
   private persistenceProviderId(): MemorySpace['provider']['id'] | undefined {
     const strategy = this.config.persistenceStrategy
     return strategy.providerDefaulted === true ? this.memorySpaces.defaultProviderId() : strategy.providerId
@@ -1293,13 +1393,76 @@ export class MemorySpacesService {
 
   async updateProviderService(providerId: MemorySpace['provider']['id'], settings: Record<string, string | number | boolean>, clearSecrets: readonly string[] = [], enabled = true, signal?: AbortSignal) {
     this.assertWritable()
-    if (this.isNativeProvider(providerId)) throw new Error('Mnemon Native service settings are managed by the native configuration')
+    if (this.isNativeProviderId(providerId)) throw new Error('Mnemon Native service settings are managed by the native configuration')
     if (!enabled) return this.memorySpaces.updateProviderService(providerId, settings, clearSecrets, false)
     const connection = this.memorySpaces.resolveProviderService(providerId, settings, clearSecrets)
     const provider = this.providers.get(providerId)
     if (provider?.discover === undefined) throw new Error(`${this.providerCatalog.descriptor(providerId).label} does not support Memory Space discovery`)
     const discovered = await provider.discover(connection, signal)
     return this.memorySpaces.syncProviderService(providerId, connection, discovered)
+  }
+
+  async rediscoverProviders(trigger: MemorySpaceRediscovery['trigger'], signal?: AbortSignal, providerTimeoutMs = MEMORY_SPACES_REDISCOVERY_PROVIDER_TIMEOUT_MS): Promise<MemorySpaceRediscovery> {
+    this.assertWritable()
+    const key = this.memorySpaces.providerRegistryPath
+    const entry = rediscoveries.get(key) ?? {}
+    rediscoveries.set(key, entry)
+    while (entry.running !== undefined) {
+      const joined = entry.running
+      try {
+        return await (signal === undefined ? joined : untilAborted(joined, signal))
+      } catch {
+        signal?.throwIfAborted()
+      }
+    }
+    const cleanupIfIdle = () => {
+      if ((activeServiceCounts.get(key) ?? 0) === 0 && entry.running === undefined) {
+        rediscoveries.delete(key)
+      }
+    }
+    const running = this.runRediscovery(trigger, signal, providerTimeoutMs)
+    const tracked = running.then(
+      outcome => {
+        entry.last = outcome
+        if (entry.running === tracked) delete entry.running
+        cleanupIfIdle()
+        return outcome
+      },
+      error => {
+        if (entry.running === tracked) delete entry.running
+        cleanupIfIdle()
+        throw error
+      },
+    )
+    entry.running = tracked
+    return await tracked
+  }
+
+  private async runRediscovery(trigger: MemorySpaceRediscovery['trigger'], signal: AbortSignal | undefined, providerTimeoutMs: number): Promise<MemorySpaceRediscovery> {
+    const services = this.memorySpaces.providerServices().items.filter(item => item.enabled && !this.isNativeProviderId(item.providerId))
+    const results = await Promise.all(services.map(async (item): Promise<MemorySpaceRediscoveryResult | undefined> => {
+      const provider = this.providers.get(item.providerId)
+      if (provider?.discover === undefined) return undefined
+      const label = this.providerCatalog.descriptor(item.providerId).label
+      const timeout = AbortSignal.timeout(providerTimeoutMs)
+      const bounded = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
+      try {
+        const connection = this.memorySpaces.resolveProviderService(item.providerId, {})
+        const discovered = await untilAborted(provider.discover(connection, bounded), bounded)
+        signal?.throwIfAborted()
+        const mounted = this.memorySpaces.mountDiscovered(item.providerId, connection, discovered)
+        return { providerId: item.providerId, label, found: discovered.length, added: mounted.added.map(body => ({ id: body.id, name: body.name })), disconnected: mounted.disconnected }
+      } catch (error) {
+        signal?.throwIfAborted()
+        const failure = { providerId: item.providerId, label, found: 0, added: [], disconnected: 0 }
+        if (timeout.aborted) {
+          const limit = providerTimeoutMs < 1_000 ? `${providerTimeoutMs} ms` : `${Math.round(providerTimeoutMs / 1_000)} seconds`
+          return { ...failure, timedOut: true, error: `did not answer within ${limit}` }
+        }
+        return { ...failure, error: error instanceof Error ? error.message : String(error) }
+      }
+    }))
+    return { at: new Date().toISOString(), trigger, results: results.filter((result): result is MemorySpaceRediscoveryResult => result !== undefined) }
   }
 
   updateSpace(id: string, request: UpdateMemorySpaceRequest): MemorySpace {
@@ -1353,10 +1516,7 @@ export class MemorySpacesService {
     }
     if (insights.length === 0) {
       if (deactivateSources) {
-        for (const source of sources) {
-          if (!source.active) continue
-          this.memorySpaces.setActive(source.id, false)
-        }
+        this.memorySpaces.setActiveMany(sources.filter(source => source.active).map(source => source.id), false)
       }
 
       return { action: 'merged', imported: 0, updated: 0, skipped: 0, edges_inserted: 0, targetMemoryBodyId: target.id }
@@ -1373,10 +1533,7 @@ export class MemorySpacesService {
         && counts.reduce<number>((sum, value) => sum + Number(value), 0) === insights.length
       this.activateAfterWrite(target, complete)
       if (deactivateSources && complete) {
-        for (const source of sources) {
-          if (!source.active) continue
-          this.memorySpaces.setActive(source.id, false)
-        }
+        this.memorySpaces.setActiveMany(sources.filter(source => source.active).map(source => source.id), false)
       }
 
       const completion = mutationResultCompletion(result)
@@ -1396,14 +1553,13 @@ export class MemorySpacesService {
     if (ids === undefined || ids.length === 0) return this.memorySpaces.active()
     const requested = [...new Set(ids.map(id => id.trim()).filter(id => id !== ''))]
     const available = new Map<string, MemorySpace>()
-    // One live catalog snapshot for the pinned read; preserve first-match lookup semantics.
     for (const body of this.memorySpaces.list()) if (!available.has(body.id)) available.set(body.id, body)
     return requested.map(id => {
       const normalized = validateMemorySpaceId(id)
       const body = available.get(normalized)
       if (body === undefined) throw new Error(`unknown memory space: ${normalized}`)
       if (!body.active) throw new Error(`memory space is not active for reading: ${id}`)
-      if (!this.isNativeSpace(body) && !this.memorySpaces.providerServiceEnabled(body.provider.id)) throw new Error(`${body.provider.label} is disabled on the dsh-mnemon page under Plugins`)
+      if (!this.isNativeSpace(body) && !this.memorySpaces.isProviderEnabledCurrent(body.provider.id)) throw new Error(`${body.provider.label} is disabled on the DSH Mnemon page under Plugins`)
       return body
     })
   }
@@ -1412,7 +1568,7 @@ export class MemorySpacesService {
     if (id !== undefined && id.trim() !== '') {
       const body = this.memorySpaces.get(id)
       if (!body.active) throw new Error(`memory space is not active for reading: ${body.id}`)
-      if (!this.isNativeSpace(body) && !this.memorySpaces.providerServiceEnabled(body.provider.id)) throw new Error(`${body.provider.label} is disabled on the dsh-mnemon page under Plugins`)
+      if (!this.isNativeSpace(body) && !this.memorySpaces.isProviderEnabledCurrent(body.provider.id)) throw new Error(`${body.provider.label} is disabled on the DSH Mnemon page under Plugins`)
       return body
     }
     const active = this.memorySpaces.active()
@@ -1423,7 +1579,7 @@ export class MemorySpacesService {
   private writeSpace(id?: string): MemorySpace {
     if (id !== undefined && id.trim() !== '') {
       const body = this.memorySpaces.get(id)
-      if (!this.isNativeSpace(body) && !this.memorySpaces.providerServiceEnabled(body.provider.id)) throw new Error(`${body.provider.label} is disabled on the dsh-mnemon page under Plugins`)
+      if (!this.isNativeSpace(body) && !this.memorySpaces.isProviderEnabledCurrent(body.provider.id)) throw new Error(`${body.provider.label} is disabled on the DSH Mnemon page under Plugins`)
       return body
     }
     const active = this.memorySpaces.active()
@@ -1435,11 +1591,8 @@ export class MemorySpacesService {
     const key = request.memoryBodyId?.trim() ?? ''
     const body = destinations?.get(key) ?? this.writeSpace(request.memoryBodyId)
     destinations?.set(key, body)
-    // Runtime entries are capped at 8 KiB. Keep the service boundary large
-    // enough for the Host to archive any valid hot-memory entry byte-for-byte;
-    // the UI remains at its existing 8,000-character limit.
-    const content = required(request.content, 'content', 8 * 1024)
-    const importance = integer(request.importance, 3, 1, 5)
+    const content = required(request.content, 'content', MAX_REMEMBER_CONTENT_LENGTH)
+    const importance = request.importance === undefined ? undefined : integer(request.importance, 3, 1, 5)
     const category = allowed(request.category, CATEGORIES, 'category') ?? 'general'
     const source = allowed(request.source, SOURCES, 'source') ?? 'user'
     const tags = commaList(request.tags, 'tags', 20)?.split(',')
@@ -1448,7 +1601,7 @@ export class MemorySpacesService {
       body,
       request: {
         content,
-        importance,
+        ...(importance === undefined ? {} : { importance }),
         category,
         source,
         memoryBodyId: body.id,
@@ -1481,7 +1634,6 @@ export class MemorySpacesService {
   }
 
   private activateAfterWrite(body: MemorySpace, providerChanged: boolean): void {
-    // Even an unconfirmed write may have reached the Provider; rebuild the index on the next read.
     this.invalidateEntityIndex(body.id)
     if (!providerChanged) return
     if (!body.active) this.memorySpaces.setActive(body.id, true)

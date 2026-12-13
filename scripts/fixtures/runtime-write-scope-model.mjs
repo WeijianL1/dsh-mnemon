@@ -9,7 +9,6 @@ export const archiveScopePending = 'Issue 250 pending checkpoint. '.repeat(9).tr
 const text = message => typeof message?.content === 'string' ? message.content : (message?.content ?? []).map(block => block.text ?? '').join('\n')
 const parseResult = message => { try { return JSON.parse(text(message)) } catch { return { error: text(message) } } }
 
-/** Script model decisions only; the pinned View, tool dispatch and Native writes remain real. */
 export function runtimeWriteScopeModel(report) {
   const childRequests = new Map()
   return request => {
@@ -36,7 +35,7 @@ export function runtimeWriteScopeModel(report) {
         return { name: 'mnemon_memory_body_create', args: { name, description: 'Disposable synthetic archive destination for issue 250.' } }
       }
       if (prompt.includes('Execute this update-memory-body request now')) {
-        const memoryBodyId = prompt.match(/^- Preferred Memory Space ID: (.+)$/m)?.[1]
+        const memoryBodyId = prompt.match(/^- (?:Preferred )?Memory Space ID: (.+)$/m)?.[1]
         assert(memoryBodyId, 'update worker requires the actual Source-created id')
         return { name: 'mnemon_memory_body_update', args: { memoryBodyId, active: true } }
       }

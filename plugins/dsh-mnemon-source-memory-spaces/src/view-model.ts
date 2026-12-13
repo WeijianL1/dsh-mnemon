@@ -4,7 +4,6 @@ function boundedToolText(value: string, maximum: number): string {
   return value.length <= maximum ? value : `${value.slice(0, maximum - 1)}…`
 }
 
-/** Strip control-plane paths, provider settings, and statistics from model output. */
 export function modelSpaceCatalog(catalog: MemorySpaceCatalog) {
   const items = catalog.items.slice(0, MODEL_MEMORY_BODY_LIMIT)
   return {
@@ -31,17 +30,21 @@ export function modelSpaceCatalog(catalog: MemorySpaceCatalog) {
   }
 }
 
-
-/** Keep health diagnostics useful without exposing complete control-plane state. */
 export function modelStatus(status: MemorySpacesStatus) {
   const active = status.memoryBodies.filter(body => body.active && body.providerEnabled !== false)
   const unhealthy = active.filter(body => !body.healthy)
+  const summed = active.filter(body => body.healthy && body.stats !== undefined)
   const relevantProviders = status.providerServices?.filter(provider => (
     provider.enabled || provider.configured || provider.memoryBodyCount > 0 || provider.status === 'unhealthy'
   )) ?? []
   const providers = relevantProviders.slice(0, 16)
+  const providerReady = status.commandFound === true || (status.providerServices ?? []).some(provider => provider.enabled && provider.configured)
+  const notice = status.memoryBodies.length > 0 ? undefined : providerReady
+    ? 'No Memory Space exists yet, so durable memory has nowhere to go and a full MEMORY.md archives to a local file. Create and activate a Memory Space to keep durable memory.'
+    : 'No Memory Space exists, and none can be created until a memory Provider is ready, so durable memory has nowhere to go and a full MEMORY.md archives to a local file. Install the Mnemon CLI for Mnemon Native, or connect another Provider on the DSH Mnemon page under Plugins, then create and activate a Memory Space.'
   return {
     healthy: status.healthy && unhealthy.length === 0,
+    ...(notice === undefined ? {} : { notice }),
     ...(status.error === undefined ? {} : { error: boundedToolText(status.error, 1_000) }),
     ...(status.version === undefined ? {} : { version: boundedToolText(status.version, 120) }),
     commandFound: status.commandFound,
@@ -66,6 +69,8 @@ export function modelStatus(status: MemorySpacesStatus) {
     omittedProviderCount: Math.max(0, relevantProviders.length - providers.length),
     ...(status.stats === undefined ? {} : {
       aggregate: {
+        scope: 'Sums over the active, healthy Memory Spaces whose Provider reports statistics (spaces); the others add nothing. totalInsights counts live memories, and deletedInsights the forgotten ones a Provider keeps, as Mnemon Native does.',
+        spaces: summed.length,
         totalInsights: status.stats.totalInsights,
         deletedInsights: status.stats.deletedInsights,
         edgeCount: status.stats.edgeCount,
@@ -76,8 +81,6 @@ export function modelStatus(status: MemorySpacesStatus) {
   }
 }
 
-
-/** Preserve valid JSON when the Route's evidence budget is smaller than a directory. */
 export function modelJson(value: unknown, maximum: number): string {
   const bounded = structuredClone(value) as { items?: unknown[]; providers?: unknown[]; omittedCount?: number; omittedProviderCount?: number }
   let result = JSON.stringify(bounded)

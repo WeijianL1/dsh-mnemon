@@ -4,17 +4,18 @@
 
 dsh-mnemon 为 DeepSeek Harness 提供三类记忆：每一轮都会用到的**运行时记忆**、问题需要时才检索的**项目档案**，以及存放在你所选 Provider 上的长期证据**记忆空间**。主策略决定它们如何参与每一轮对话，主策略与增强都在插件页中选择。从默认的分层策略开始即可，日常使用无需管理插件。
 
-[![可组合记忆插件页中的记忆组合面板](../assets/webui-v0.5.19/zh-CN/plugin-composition.jpg)](./guides/ui-guide.md#在插件页中)
+[![可组合记忆插件页中的记忆组合面板](../assets/webui/zh-CN/plugin-composition.jpg)](./guides/ui-guide.md#在插件页中)
 
 ## 使用记忆系统
 
 | 要完成的事 | 指南 |
 |---|---|
 | 从零安装并启动：网页、桌面版或命令行，到第一条记忆 | [安装与启动](./guides/installation.md) |
-| 保存并用上第一批记忆 | [快速开始](./guides/getting-started.md) |
+| 保存并用上第一批记忆 | [入门指南](./guides/getting-started.md) |
 | 熟悉对话、记忆系统与插件页 | [界面指南](./guides/ui-guide.md) |
 | 了解每个组件与策略能做什么 | [能力地图](./guides/capabilities.md) |
 | 选择并接入长期记忆后端 | [Provider 指南](./guides/memory-providers.md) |
+| 管理技能，让它们从对话中改进，测试它们并安装更多技能 | [技能管理](./guides/skills.md) |
 | 备份、迁移存储或排查故障 | [运维指南](./guides/operations.md) |
 | 升级已有安装 | [兼容性与升级](./reference/compatibility.md) |
 
@@ -36,9 +37,28 @@ dsh-mnemon 为 DeepSeek Harness 提供三类记忆：每一轮都会用到的**�
 | 让皮肤适配 Mnemon 背景与透明度 | [皮肤开发](./development/skin-integration.md) |
 | 构建、测试与真实 WebUI 截图 | [开发与验证](./development/README.md) |
 | 为独立包管理版本和发布 | [发布流程](./development/releasing.md) |
+| 参与贡献：规则与验证脚本 | [贡献指南](../../CONTRIBUTING.zh-CN.md) · [脚本](../../scripts/README.md)（英文） |
 
 ## 最新变化
 
-[v0.5.24](./releases/v0.5.24.md) 让实体页统计并列出带有某个实体的全部记忆，选中后立即显示，相关记忆只在需要时查找。[v0.5.23](./releases/v0.5.23.md) 减少了 Runtime 压缩、Document 查询、空间发现、多路召回、批量准备与 Holographic 排名中的重复工作，保留结果顺序和存储格式。[全部版本](./releases/README.md) · [路线图](./roadmap.md) · [历史验收证据](../pr-assets/README.md)
+- 已排除的工作区也能在记忆源加载期间恢复会话。新增可检索文档时可复用原有提示词前缀。Windows 支持从 pnpm 和 npm 自定义目录查找命令。 [v0.5.67](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.67)
+- 新增对 DSH 0.3.0-alpha.1 的支持，保留对现有 0.2.x 宿主的兼容。现在可以改名或合并本地技能、指定技能目录，以及限制跨会话的空闲复盘。 [v0.5.66](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.66)
+- 记忆宿主已卸载时，当前回合可以继续。PTC 空闲复盘误发直接工具调用后，可以改用 `run_code` 重试，并在外层调用成功后记录结果。 [v0.5.65](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.65)
+- DSH Mnemon 设置页按「组合」「存储」「通用」分组，切换标签页时会保留未应用的修改。档案长标题下的「编辑」和「删除」保持同排，启动清理也减少了重复读取会话数据。 [v0.5.64](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.64)
+- 「存入记忆」的自动保存会显示耗时，关闭再打开仍可查看结果。DSH 启动就绪后会补跑已到期的 Git 备份，无需凭据的本地仓库也可正常备份。 [v0.5.63](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.63)
+- `/mnemon` 随配置中的语言偏好切换，新生成的技能建议也采用所选语言。Mnemon Native CLI 崩溃时，记忆空间会显示实际调用的程序和退出原因。 [v0.5.62](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.62)
+- DSH 0.2.3-alpha.3 的 PTC 会话按权限展示记忆工具，只读会话跳过写入型复盘。DSH 无法弹出必要的写入确认时，Mnemon 会说明原因。文档工作区被移走后，其他记忆来源仍可使用。 [v0.5.61](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.61)
+- 生成带附件的技能草案时，如果回传的 JSON 格式有误，同一子代理有一次重新提交结果的机会。附件列表后多写右花括号时，提示会指出具体错误。[v0.5.60](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.60)
+- 路径末尾有空格的工作区可以正常使用记忆功能。重启后会归档中断的后台会话，技能进化页也支持删除已处理的建议。[v0.5.59](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.59)
+- [v0.5.58](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.58) · 自动 Git 备份在重启后按上次同步时间续算。设置页读取失败会自动重试，仍然失败时会显示原因。
+- [v0.5.57](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.57) · 缩小 Starter 前端包，保留设置页的八种语言和独立记忆空间工作台的完整翻译。
+- [v0.5.56](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.56) · 统一 Mnemon Web UI 的 DSH 提示气泡，运行时记忆调用缺少参数时给出字段说明与示例。
+- [v0.5.55](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.55) · 缩小前端体积，支持最多 24 小时的闲时复盘等待，并让会话冻结快照在项目档案和记忆空间的日常更新中保持稳定。
+- [v0.5.51](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.51)：支持项目档案与记忆空间独立全局共享、可选 BM25 索引召回及空闲审查稳定性修复。
+- [v0.5.50](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.50)：重新整理设置层级，优化窄窗口布局和记忆空间图谱，并减少技能页的重复读取。
+- [v0.5.49](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.49)：按需记忆召回、DSH 0.2.2-rc.5 静默托管空闲审查及水位线重试恢复。
+- [v0.5.48](https://github.com/omdsh-dev/dsh-mnemon/releases/tag/v0.5.48)：修复可选策略激活与 Cordis 根上下文兼容，减少后台任务干扰，并增加可选 3D 记忆概览。
 
-指南描述当前版本。截图与录屏来自 [v0.5.19 图集](../assets/webui-v0.5.19/README.md)，安装步骤来自[安装图集](../assets/install-v0.5.19/README.md)；带日期的 PR 记录只证明其标注的代码修订与环境。内部 Host RPC 不属于对外插件 SDK。
+[更新日志](../../CHANGELOG.zh-CN.md) · [版本历史](./releases/README.md) · [路线图](./roadmap.md)
+
+指南描述当前版本。产品媒体统一保存在 [docs/assets](../assets/README.md)（[WebUI](../assets/webui/README.md)、[技能管理](../assets/skills/README.md)、[安装引导](../assets/install/README.md)）。内部 Host RPC 不属于对外插件 SDK。

@@ -1,43 +1,44 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import type { HostAgent, HostSubagentRun, ToolExecution } from './dsh.ts'
+import type { MemoryToolName } from './protocol.ts'
+import { activationOwned, isReservedChild, reservedChildId, withReservedChild, type ActivationOwnership } from './agent-compat.ts'
 
 export interface ReviewToolHost {
-  agents?: { isOwnedBy?(id: string, parent: HostAgent): boolean }
-  on(name: string, listener: (...args: never[]) => unknown): unknown
+  agents?: { isOwnedBy?(id: string, parent: HostAgent): boolean; get?(id: string): HostAgent | undefined }
+  subagents?: ActivationOwnership
+  on(name: string, listener: (...args: never[]) => unknown, options?: { prepend?: boolean }): unknown
 }
 
-// One store distinguishes nested starts as well as independent overlapping starts.
-const startingReview = new AsyncLocalStorage<symbol>()
+const startingChild = new AsyncLocalStorage<symbol>()
 
-/**
- * Pausing stays the conservative default while Team tools are installed; the
- * operator can select scoped review instead (verified with DSH/Teams
- * 0.1.7-rc.2). That opt-in still requires startGuardedReview; it never removes
- * another plugin's policy.
- */
 export function idleReviewBlockReason(parent: HostAgent, agentTeams: 'pause' | 'scoped' = 'pause'): 'agent-team' | undefined {
-  return agentTeams !== 'scoped' && parent.ctx?.get?.('agentTeams') !== undefined
-    && parent.ctx.tools?.get?.('spawn_teammate', parent) !== undefined ? 'agent-team' : undefined
+  if (agentTeams === 'scoped') return undefined
+  try {
+    const teams = parent.ctx?.get?.('agentTeams') as { isEnabled?(agent: HostAgent): boolean } | undefined
+    if (teams === undefined) return undefined
+    const tools = parent.ctx.tools
+    const active = tools?.get?.('spawn_teammate', parent) !== undefined
+      || typeof teams?.isEnabled === 'function' && teams.isEnabled(parent) && tools?.get?.('team_task_create', parent) !== undefined
+    return active ? 'agent-team' : undefined
+  } catch {
+    return 'agent-team'
+  }
 }
 
 export type ReviewToolPolicy = (execution: Readonly<ToolExecution>) => string | undefined
 
 type ReviewLayer = 'working-memory' | 'documents'
 
+const DOCUMENT_WRITE = 'mnemon_document_create' satisfies MemoryToolName
+const WORKING_MEMORY_WRITE = 'mnemon_runtime_memory' satisfies MemoryToolName
+
 function reviewLayer(execution: Readonly<ToolExecution>): ReviewLayer | undefined {
-  if (execution.name === 'mnemon_document_create') return 'documents'
-  if (execution.name !== 'mnemon_runtime_memory') return undefined
+  if (execution.name === DOCUMENT_WRITE) return 'documents'
+  if (execution.name !== WORKING_MEMORY_WRITE) return undefined
   const input = execution.arguments
-  // Profile changes (target=user) never belong in a Document, so they stay independent.
   return typeof input === 'object' && input !== null && (input as { target?: unknown }).target === 'memory' ? 'working-memory' : undefined
 }
 
-/**
- * One idle review pass records project knowledge in one layer (#319). The first
- * Document creation or working-memory change it admits claims the pass; the
- * other layer is refused from then on, even when that first call fails, so a
- * refused or full layer is never evaded by writing the same knowledge elsewhere.
- */
 export function reviewLayerPolicy(): ReviewToolPolicy {
   let claimed: ReviewLayer | undefined
   return execution => {
@@ -51,14 +52,7 @@ export function reviewLayerPolicy(): ReviewToolPolicy {
   }
 }
 
-/**
- * DSH restrict() filters inherited capabilities, leaving own-scope plugin tools
- * visible. Attach its monotonic execution guard during publication, before a
- * review child can run. Async context attributes concurrent provider starts;
- * public registry ownership verifies the exact causal parent. An optional
- * policy then judges each allowed call, PTC sub-dispatches included.
- */
-export async function startGuardedReview(
+export function startGuardedReview(
   host: ReviewToolHost,
   parent: HostAgent,
   toolNames: readonly string[],
@@ -66,33 +60,103 @@ export async function startGuardedReview(
   published?: (agent: HostAgent) => void,
   policy?: ReviewToolPolicy,
 ): Promise<HostSubagentRun> {
-  const agents = host.agents
-  if (typeof agents?.isOwnedBy !== 'function') throw new Error('Mnemon review requires DSH Agent ownership and scoped tool guard support')
-  const pending = Symbol('Mnemon review publication')
   const allowed = new Set(toolNames)
+  return startGuardedChild(host, parent, start, execution => {
+    if (execution.name === 'run_code' || (execution.name !== undefined && allowed.has(execution.name))) return policy?.(execution)
+    return `Mnemon review cannot execute ${JSON.stringify(execution.name)}; reuse the inherited checkpoint and bounded Document search.`
+  }, { purpose: 'review', ...(published === undefined ? {} : { published }) })
+}
+
+export function confineReadOnlyPolicy(agent: HostAgent): void {
+  if (typeof agent.session.append !== 'function') return
+  const sandbox = agent.ctx?.get?.('sandboxPolicy') as { overrideOf?(session: unknown): unknown } | undefined
+  if (sandbox !== undefined && sandbox.overrideOf?.(agent.session) !== 'read-only') {
+    agent.session.append('sandbox/mode', { mode: 'read-only', source: 'delegation' })
+  }
+  const approval = agent.ctx?.get?.('approval') as { overrideOf?(session: unknown): unknown } | undefined
+  if (approval !== undefined && approval.overrideOf?.(agent.session) !== 'never') {
+    agent.session.append('approval/policy', { policy: 'never', source: 'delegation' })
+  }
+}
+
+export function presentNativeTools(agent: HostAgent): (() => unknown) | undefined {
+  const tools = agent.ctx?.tools
+  if (typeof tools?.presentAs !== 'function') return undefined
+  try {
+    const dispose = tools.presentAs('native')
+    return typeof dispose === 'function' ? dispose as () => unknown : undefined
+  } catch {
+    return undefined
+  }
+}
+
+export interface GuardedChildOptions {
+  purpose: string
+  published?: (agent: HostAgent) => void
+  configure?: (agent: HostAgent) => (() => unknown) | void
+  optional?: boolean
+}
+
+export async function startGuardedChild(
+  host: ReviewToolHost,
+  parent: HostAgent,
+  start: () => Promise<HostSubagentRun>,
+  guard: (execution: ToolExecution) => string | undefined,
+  options: GuardedChildOptions,
+): Promise<HostSubagentRun> {
+  parent.ctx?.fiber?.assertActive()
+  const { purpose, published, configure } = options
+  const agents = host.agents
+  const reserved = activationOwned(host.subagents)
+  if (reserved && typeof agents?.get !== 'function') throw new Error(`Mnemon ${purpose} requires exact live Agent lookup`)
+  if (!reserved && typeof agents?.isOwnedBy !== 'function') {
+    if (options.optional === true) return start()
+    throw new Error(`Mnemon ${purpose} requires DSH Agent ownership and scoped tool guard support`)
+  }
+  const pending = Symbol(`Mnemon ${purpose} publication`)
   const guards = new Map<HostAgent, () => unknown>()
   let attachmentError: unknown
+  let expectedChildId: string | undefined
   let run: HostSubagentRun | undefined
   const listener = host.on('agent/created', (({ agent }: { agent: HostAgent }) => {
-    if (startingReview.getStore() !== pending || !agents.isOwnedBy!(agent.id, parent)) return
+    if (startingChild.getStore() !== pending) return
+    if (reserved ? agent.id !== expectedChildId || !isReservedChild(agents, parent, agent) : !agents!.isOwnedBy!(agent.id, parent)) return
     try {
-      const tools = agent.ctx.tools
-      if (typeof tools?.guard !== 'function') throw new Error('Mnemon review requires DSH scoped tool guard support')
-      const dispose = tools.guard((execution: ToolExecution) => {
-        // PTC is a transport: DSH also guards each end-capability sub-dispatch.
-        if (execution.name === 'run_code' || (execution.name !== undefined && allowed.has(execution.name))) return policy?.(execution)
-        return `Mnemon review cannot execute ${JSON.stringify(execution.name)}; reuse the inherited checkpoint and bounded Document search.`
-      })
-      if (typeof dispose !== 'function') throw new Error('Mnemon review tool guard did not return a disposer')
-      guards.set(agent, dispose as () => unknown)
+      parent.ctx?.fiber?.assertActive()
+      agent.ctx?.fiber?.assertActive()
+      const tools = agent.ctx?.tools
+      if (typeof tools?.guard !== 'function') {
+        if (options.optional === true && !reserved) return
+        throw new Error(`Mnemon ${purpose} requires DSH scoped tool guard support`)
+      }
+      const restore = configure?.(agent)
+      let dispose: unknown
+      try {
+        dispose = tools.guard(guard)
+        if (typeof dispose !== 'function') throw new Error(`Mnemon ${purpose} tool guard did not return a disposer`)
+      } catch (error) {
+        if (typeof restore === 'function') {
+          try { restore() } catch { }
+        }
+        throw error
+      }
+      const stopGuard = dispose as () => unknown
+      guards.set(agent, typeof restore === 'function' ? async () => {
+        const outcomes = await Promise.allSettled([
+          Promise.resolve().then(() => stopGuard()),
+          Promise.resolve().then(() => restore()),
+        ])
+        const failed = outcomes.filter(outcome => outcome.status === 'rejected')
+        if (failed.length === 1) throw failed[0]!.reason
+        if (failed.length > 1) throw new AggregateError(failed.map(outcome => outcome.reason), `Mnemon ${purpose} guard cleanup failed`)
+      } : stopGuard)
       published?.(agent)
     } catch (error) {
       attachmentError = error
-      // Synchronous publication failure lets the provider roll back the child.
       throw error
     }
-  }) as never)
-  if (typeof listener !== 'function') throw new Error('Mnemon review creation observer did not return a disposer')
+  }) as never, { prepend: true })
+  if (typeof listener !== 'function') throw new Error(`Mnemon ${purpose} creation observer did not return a disposer`)
   let disposeObserver: (() => unknown) | undefined = listener as () => unknown
   const closeObserver = async () => {
     const dispose = disposeObserver
@@ -104,26 +168,33 @@ export async function startGuardedReview(
     guards.clear()
     const outcomes = await Promise.allSettled(disposers.map(async dispose => { await dispose() }))
     const failed = outcomes.filter(outcome => outcome.status === 'rejected')
-    if (failed.length) throw new AggregateError(failed.map(outcome => outcome.reason), 'Mnemon review guard cleanup failed')
+    if (failed.length) throw new AggregateError(failed.map(outcome => outcome.reason), `Mnemon ${purpose} guard cleanup failed`)
   }
   try {
-    run = await startingReview.run(pending, start)
+    run = await startingChild.run(pending, () => reserved ? withReservedChild(parent, () => {
+      expectedChildId = reservedChildId(parent)
+      return start()
+    }, true) : start())
     if (attachmentError !== undefined) throw attachmentError
-    const child = run.localAgent
+    const runId = run.id
+    const child = run.localAgent ?? [...guards.keys()].find(agent => agent.id === runId)
     if (child === undefined || !guards.has(child)) {
-      throw new Error('Mnemon review provider did not publish a local child with its scoped tool guard')
+      const local = run.localAgent ?? agents?.get?.(runId)
+      if (!reserved && options.optional === true && guards.size === 0 && typeof local?.ctx?.tools?.guard !== 'function') {
+        await closeObserver()
+        return run
+      }
+      throw new Error(`Mnemon ${purpose} provider did not publish a local child with its scoped tool guard`)
     }
-    // Close publication observation before transferring the owned child; a
-    // disposer failure must take the same rollback path as a failed start.
     await closeObserver()
     const active = run
     return { id: active.id, localAgent: child, result: active.result, async dispose() {
       try { await active.dispose() } finally { await release() }
     } }
   } catch (error) {
-    try { await closeObserver() } catch { /* Preserve the original start failure. */ }
-    try { await run?.dispose() } catch { /* Guards remain until child cleanup settles. */ }
-    try { await release() } catch { /* Every guard disposer was attempted. */ }
+    try { await closeObserver() } catch { }
+    try { await run?.dispose() } catch { }
+    try { await release() } catch { }
     throw error
   }
 }

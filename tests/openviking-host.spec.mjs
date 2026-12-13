@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import openviking from 'dsh-mnemon-provider-openviking'
 import { compositionFixture } from './fixtures/composition.ts'
 import { openVikingProtocolFixture } from '../scripts/fixtures/openviking-protocol.mjs'
+import { openVikingUserKeyFixture } from '../scripts/fixtures/openviking-user-key.mjs'
 import { MnemonSubagentCoordinator } from '../src/host/subagent.ts'
 import { SourceSession } from '../src/host/source-session.ts'
 import { registerTools } from '../src/host/tools.ts'
@@ -47,17 +49,19 @@ describe('OpenViking writes through composed Host and Sources', () => {
   it('writes through a Host tool and retains Provider instance, account, and Source isolation', async () => {
     const f = await fixture()
     const tools = new Map()
-    registerTools({ tools: { register: tool => tools.set(tool.name, tool) } }, f.live, f.coordinator)
+    registerTools({ tools: { register: tool => { tools.set(tool.name, tool); return () => { tools.delete(tool.name) } } } }, f.live, f.coordinator, f.extensions)
     const child = { id: 'openviking-child', session: { header: { cwd: f.workspace, origin: 'subagent', parentSession: f.agent.id }, ...sessionLog() } }
     const turn = await f.graph.composableTurns.beginTurn(f.agent.id + ':1', agentScope(f.agent, f.config))
     f.graph.composableTurns.pinTurn(child.id + ':1', agentScope(child, f.config), turn.view.id)
     const content = 'Synthetic work release canary.\n逐字读回。'
-    const receipt = await tools.get('mnemon_remember').execute({ memoryBodyId: f.work.id, content, category: 'decision' }, { agent: child, signal: new AbortController().signal })
+    const receipt = await tools.get('mnemon_remember').execute({ memoryBodyId: f.work.id, content, category: 'decision', importance: 3 }, { agent: child, signal: new AbortController().signal })
     expect(receipt).toMatchObject({ action: 'stored', id: expect.stringContaining('viking://user/default/memories/experiences/'), memoryBodyId: f.work.id })
     expect(await f.spaces.read('search', { query: 'work release canary', memoryBodyIds: [f.work.id] }))
       .toMatchObject({ results: [{ id: receipt.id, content, memoryBodyId: f.work.id }] })
     expect(await f.spaces.read('search', { query: 'work release canary', memoryBodyIds: [f.personal.id] })).toMatchObject({ results: [] })
     expect([...f.backend.files.values()].map(file => file.account)).toEqual(['work'])
+    // The content API takes the memory alone (OpenViking 0.4.16 refuses tags there); the tags follow in their own call.
+    expect([...f.backend.files.values()].map(file => file.tags)).toEqual([['source=mnemon', 'category=decision', 'importance=3']])
     expect((await f.spaces.read('body-directory')).items.find(item => item.id === f.work.id).active).toBe(true)
     expect((await f.spaces.read('body-directory')).items.find(item => item.id === f.personal.id).active).toBe(f.personal.active)
     expect((await f.graph.source('runtime').read('snapshot')).entries).toEqual([])
@@ -103,5 +107,57 @@ describe('OpenViking writes through composed Host and Sources', () => {
     await expect(f.coordinator.archiveDocument(f.agent, created.document.id, new AbortController().signal)).rejects.toThrow('remote content may remain')
     expect(await documents.read('document', { id: created.document.id })).toMatchObject({ status: 'active', content: created.document.content })
     expect(f.backend.requests.filter(request => request.method === 'DELETE')).toEqual([])
+  })
+})
+
+describe('OpenViking user-key configuration in a composed Host', () => {
+  it('saves two isolated instances and preserves previous settings and projections after a rejected replacement', async () => {
+    const workKey = randomUUID()
+    const personalKey = randomUUID()
+    const identities = new Map([
+      [workKey, { account: 'work', user: 'alice' }],
+      [personalKey, { account: 'personal', user: 'alice' }],
+    ])
+    const backend = openVikingUserKeyFixture(identities)
+    await new Promise(resolve => backend.server.listen(0, '127.0.0.1', resolve))
+    releases.push(() => new Promise(resolve => backend.server.close(resolve)))
+    const f = await compositionFixture({}, { providers: [
+      { instanceId: 'work-cloud', module: openviking, config: undefined },
+      { instanceId: 'personal-cloud', module: openviking, config: undefined },
+    ] })
+    releases.push(f.dispose)
+    const spaces = f.graph.source('memory-spaces')
+    const endpoint = `http://127.0.0.1:${backend.server.address().port}/openviking`
+    const settings = { endpoint, account: 'work', discoveryUser: 'alice', apiKey: workKey }
+    for (const account of ['', 'work']) await expect(spaces.mutate('provider-service-update', {
+      providerId: 'work-cloud', settings: { endpoint, account, apiKey: settings.apiKey }, enabled: true,
+    })).rejects.toThrow('access restrictions')
+    const saved = await spaces.mutate('provider-service-update', { providerId: 'work-cloud', settings, enabled: true })
+    expect(saved).toMatchObject({ configured: true, enabled: true, settings: { discoveryUser: 'alice' }, configuredSecrets: ['apiKey'] })
+    expect(JSON.stringify(saved)).not.toContain(settings.apiKey)
+    await spaces.mutate('provider-service-update', {
+      providerId: 'personal-cloud', settings: { ...settings, account: 'personal', apiKey: personalKey }, enabled: true,
+    })
+    const catalog = await spaces.read('body-directory')
+    const work = catalog.items.find(item => item.provider.id === 'work-cloud')
+    const personal = catalog.items.find(item => item.provider.id === 'personal-cloud')
+    expect(work).toBeDefined()
+    expect(personal).toBeDefined()
+    const receipt = await spaces.mutate('remember', { memoryBodyId: work.id, content: 'Synthetic work-only memory.', category: 'fact', importance: 3 })
+    expect(receipt).toMatchObject({ action: 'stored', tagsApplied: true })
+    expect([...backend.files.values()].map(file => file.tags)).toEqual([['source=mnemon', 'category=fact', 'importance=3']])
+    expect((await spaces.read('search', { query: 'work-only', memoryBodyIds: [work.id] })).results).toHaveLength(1)
+    expect((await spaces.read('search', { query: 'work-only', memoryBodyIds: [personal.id] })).results).toHaveLength(0)
+    await expect(spaces.mutate('provider-service-update', { providerId: 'work-cloud', settings: { ...settings, discoveryUser: 'bob' }, enabled: true })).rejects.toThrow('cannot access')
+    expect((await spaces.read('body-directory')).items.map(item => item.id)).toEqual(catalog.items.map(item => item.id))
+    const services = await spaces.read('provider-services')
+    expect(services.items.find(item => item.providerId === 'work-cloud').settings.discoveryUser).toBe('alice')
+    expect((await spaces.read('search', { query: 'work-only', memoryBodyIds: [work.id] })).results).toHaveLength(1)
+    expect(backend.requests.filter(request => request.path.includes('/admin/'))).toHaveLength(2)
+    expect(backend.requests.filter(request => !request.path.includes('/admin/')).every(request => !request.identityHeaders)).toBe(true)
+    expect((await f.graph.source('runtime').read('snapshot')).entries).toEqual([])
+    expect(await f.graph.source('documents').read('snapshot')).toMatchObject({ activeCount: 0, archivedCount: 0 })
+    await spaces.mutate('forget', { memoryBodyId: work.id, id: receipt.id })
+    expect(backend.files.size).toBe(0)
   })
 })

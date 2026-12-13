@@ -9,6 +9,7 @@ import type { MnemonSourcePageOwnerProps } from "../src/client/dsh-context.ts"
 import { MnemonWorkbench } from '../src/client/MnemonWorkbench.tsx'
 import { MNEMON_COMPONENT_STATUS_SLOT } from '../src/client/component-ui.tsx'
 import { translateEn } from '../src/client/locales.ts'
+import { SelectField } from '../src/client/page-controls.tsx'
 import { PageHeader } from '../src/client/page-kit.tsx'
 import { dispatchMnemonAnchor } from '../src/client/anchor.ts'
 import {
@@ -88,7 +89,7 @@ const status: StatusView = {
   defaultRecallLimit: 10,
   recallQuality: {
     policy: 'strict-v1', lowScoreThreshold: 0.25, highScoreThreshold: 0.6,
-    candidateMultiplier: 3, maxMediumResults: 4, maxUnknownResults: 2,
+    candidateMultiplier: 3, maxMediumResults: 4, maxRankedResults: 4, maxUnknownResults: 2,
   },
   memoryBodyDirectory: '/tmp/mnemon/data',
   memoryBodies: [],
@@ -399,6 +400,37 @@ describe('Source Client presentation conformance', () => {
     await waitFor(() => expect(received.at(-1)).toEqual({ page: 'git/repository', input: undefined }))
   })
 
+  it.each(['page', 'focused', 'management'] as const)('does not mount a disabled third-party Source through its %s route', async mode => {
+    const source = { sourceInstanceKey: 'source:git', sourceTypeId: 'git', packageName: 'dsh-mnemon-source-git', role: 'repository', availability: 'ready', revision: 'r1', capabilities: ['read'], management: { label: 'Repository' } }
+    const call = vi.fn(async (_channel: string, endpoint: string) => ({ ok: true, value: endpoint === 'source-management-catalog' ? { generationId: 'g1', sources: [source] } : status }))
+    const connection = { rpc: { call }, isLoopback: true }
+    const pages = mode === 'management' ? [] : [{ id: 'git/repository', sourceTypeId: 'git', pageId: 'repository', label: 'Repository', order: 1 }]
+    const disabledSettings = settingsScope<Config>({ ...settingsSnapshot, value: { memoryTopology: { layers: { git: { enabled: false } } } } as Config })
+    const renderSlot = vi.fn(() => <div>Disabled Source content</div>)
+    render(<MnemonWorkbench connection={connection as never} settingsScope={disabledSettings} t={translateEn} locale="en"
+      {...(mode === 'focused' ? { focus: { sourceTypeId: 'git', title: 'Repository' } } : {})}
+      sourcePageDirectory={{ getSnapshot: () => pages, subscribe: () => () => {} }} renderSlot={renderSlot as never} />)
+    await screen.findByRole('heading', { name: mode === 'focused' ? /Repository.*off/ : 'System Status' })
+    act(() => dispatchMnemonAnchor({ page: 'git/repository', seed: 'disabled anchor' }))
+    expect(screen.queryByRole('tab', { name: 'Repository' })).toBeNull()
+    expect(screen.queryByText('Disabled Source content')).toBeNull()
+    expect(call.mock.calls.filter(([, endpoint]) => endpoint === 'source-management-read')).toHaveLength(0)
+  })
+
+  it('keeps a running unmanaged replacement reachable when the shipped Source component is off', async () => {
+    const source = { sourceInstanceKey: 'source:custom-runtime', sourceTypeId: 'runtime', packageName: 'acme-runtime', role: 'working-context', availability: 'ready', revision: 'r1', capabilities: ['read'], management: { label: 'Runtime' } }
+    const dashboard = { revision: 'v1', writable: true, strategyTypeId: 'general', diagnostics: [], pluginInstallation: { supported: false, suggestions: [] }, entries: [{ entryId: 'mnemon-source-runtime', packageName: 'dsh-mnemon-source-runtime', roles: ['source'], label: { en: 'Runtime memory' }, description: { en: '' }, enabled: false, active: false, writable: true, fields: [], provides: [], requires: [], requiredBy: [], config: {} }], sources: [source] }
+    const connection = { rpc: { call: vi.fn(async (_channel: string, endpoint: string) => ({ ok: true, value: endpoint === 'source-management-catalog' ? { generationId: 'g1', sources: [source] } : endpoint === 'dashboard' ? dashboard : status })) }, isLoopback: true }
+    const pages = [{ id: 'runtime/entries', sourceTypeId: 'runtime', pageId: 'entries', label: 'Runtime', order: 1 }]
+    const renderSlot = (() => <div>Replacement runtime content</div>) as never
+    render(<MnemonWorkbench connection={connection as never} settingsScope={settings} t={translateEn} locale="en" sourcePageDirectory={{ getSnapshot: () => pages, subscribe: () => () => {} }} renderSlot={renderSlot} />)
+    fireEvent.click(await screen.findByRole('tab', { name: 'Runtime memory' }))
+    expect(await screen.findByText('Replacement runtime content')).toBeTruthy()
+    fireEvent.click(screen.getByRole('tab', { name: 'Status' }))
+    act(() => dispatchMnemonAnchor({ page: 'runtime/entries' }))
+    expect(await screen.findByText('Replacement runtime content')).toBeTruthy()
+  })
+
   it('selects additional built-in Source instances without injecting a hidden default page', async () => {
     const sources = ['source:extra-runtime', 'source:mnemon-source-runtime'].map(sourceInstanceKey => ({
       sourceInstanceKey, sourceTypeId: 'runtime', packageName: 'dsh-mnemon-source-runtime', role: 'working-context',
@@ -407,13 +439,13 @@ describe('Source Client presentation conformance', () => {
     const connection = { rpc: { call: vi.fn(async (_channel: string, endpoint: string) => ({
       ok: true, value: endpoint === 'source-management-catalog' ? { generationId: 'g1', sources } : status,
     })) }, isLoopback: true }
-    const runtimePages = [{ id: 'runtime/entries', sourceTypeId: 'runtime', pageId: 'entries', label: translateEn('nav.runtime'), order: 100 }]
+    const runtimePages = [{ id: 'runtime/entries', sourceTypeId: 'runtime', pageId: 'entries', label: 'Runtime memory', order: 100 }]
     const renderSlot = ((_name: string, owner: MnemonSourcePageOwnerProps, options: { only?: string }) => options.only !== 'runtime/entries' ? null : <div>
       <span data-testid="runtime-selected-instance">{owner.management?.sourceInstanceKey}</span>
       <span data-testid="runtime-hidden-child">{!('children' in owner) ? 'no' : 'yes'}</span>
     </div>) as never
     render(<MnemonWorkbench connection={connection as never} settingsScope={settings} sessionId="s1" t={translateEn} locale="en" sourcePageDirectory={{ getSnapshot: () => runtimePages, subscribe: () => () => {} }} renderSlot={renderSlot} />)
-    fireEvent.click(await screen.findByRole('tab', { name: translateEn('nav.runtime') }))
+    fireEvent.click(await screen.findByRole('tab', { name: 'Runtime memory' }))
     await waitFor(() => expect(screen.getByTestId('runtime-selected-instance').textContent).toBe('source:mnemon-source-runtime'))
     expect(screen.getByTestId('runtime-hidden-child').textContent).toBe('no')
     fireEvent.click(screen.getByRole('button', { name: /^Select Source instance/ }))
@@ -466,7 +498,7 @@ describe('Source Client presentation conformance', () => {
     expect((screen.getByLabelText(/^Token/u) as HTMLInputElement).value).toBe('')
 
     fireEvent.change(endpoint, { target: { value: 'https://new-health.example.test' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Save configuration' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
     await waitFor(() => expect(calls).toEqual(expect.arrayContaining([
       expect.objectContaining({
         endpoint: 'source-management-mutate',
@@ -477,5 +509,71 @@ describe('Source Client presentation conformance', () => {
         }),
       }),
     ])))
+  })
+
+  it('supports roving tabIndex and ArrowLeft/ArrowRight/Home/End keyboard navigation in WorkspaceNavigation', async () => {
+    const pages = [
+      { id: 'runtime/entries', sourceTypeId: 'runtime', pageId: 'entries', label: 'Runtime memory', order: 1 },
+      { id: 'documents/library', sourceTypeId: 'documents', pageId: 'library', label: 'Documents', order: 2 },
+    ]
+    const sources = [
+      { sourceInstanceKey: 'source:runtime', sourceTypeId: 'runtime', packageName: 'dsh-mnemon-source-runtime', role: 'working-context', availability: 'ready', revision: 'r1', capabilities: ['read'], management: { label: 'Runtime memory' } },
+      { sourceInstanceKey: 'source:documents', sourceTypeId: 'documents', packageName: 'dsh-mnemon-source-documents', role: 'narrative', availability: 'ready', revision: 'r1', capabilities: ['read'], management: { label: 'Documents' } },
+    ]
+    const connection = { rpc: { call: vi.fn(async (_channel: string, endpoint: string) => ({ ok: true, value: endpoint === 'source-management-catalog' ? { generationId: 'g1', sources } : status })) }, isLoopback: true }
+    const renderSlot = ((_name: string, _owner: MnemonSourcePageOwnerProps, options: { only?: string }) => <div>Page: {options.only}</div>) as never
+
+    render(<MnemonWorkbench connection={connection as never} settingsScope={settings} t={translateEn} locale="en"
+      sourcePageDirectory={{ getSnapshot: () => pages, subscribe: () => () => {} }} renderSlot={renderSlot} />)
+
+    const statusTab = await screen.findByRole('tab', { name: 'Status' })
+    const runtimeTab = await screen.findByRole('tab', { name: 'Runtime memory' })
+    const documentsTab = await screen.findByRole('tab', { name: 'Documents' })
+
+    expect(statusTab.tabIndex).toBe(0)
+    expect(runtimeTab.tabIndex).toBe(-1)
+    expect(documentsTab.tabIndex).toBe(-1)
+
+    statusTab.focus()
+    fireEvent.keyDown(statusTab, { key: 'ArrowRight' })
+    expect(document.activeElement).toBe(runtimeTab)
+    expect(runtimeTab.getAttribute('aria-selected')).toBe('true')
+    expect(runtimeTab.tabIndex).toBe(0)
+    expect(statusTab.tabIndex).toBe(-1)
+
+    fireEvent.keyDown(runtimeTab, { key: 'End' })
+    expect(document.activeElement).toBe(documentsTab)
+    expect(documentsTab.getAttribute('aria-selected')).toBe('true')
+
+    fireEvent.keyDown(documentsTab, { key: 'ArrowRight' })
+    expect(document.activeElement).toBe(statusTab)
+    expect(statusTab.getAttribute('aria-selected')).toBe('true')
+
+    fireEvent.keyDown(statusTab, { key: 'ArrowLeft' })
+    expect(document.activeElement).toBe(documentsTab)
+    expect(documentsTab.getAttribute('aria-selected')).toBe('true')
+
+    fireEvent.keyDown(documentsTab, { key: 'Home' })
+    expect(document.activeElement).toBe(statusTab)
+    expect(statusTab.getAttribute('aria-selected')).toBe('true')
+  })
+
+  it('skips redundant root style writes in SelectField when --dsh-select-menu-max is unchanged', () => {
+    document.documentElement.style.removeProperty('--dsh-select-menu-max')
+    const setPropertySpy = vi.spyOn(document.documentElement.style, 'setProperty')
+    render(<SelectField label="Scope" value="global" options={[{ value: 'global', label: 'Global' }, { value: 'workspace', label: 'Workspace' }]} onChange={vi.fn()} />)
+
+    const trigger = screen.getByRole('button', { name: /Scope/u })
+    // Open menu: writes --dsh-select-menu-max once.
+    fireEvent.click(trigger)
+    expect(setPropertySpy.mock.calls.filter(([prop]) => prop === '--dsh-select-menu-max')).toHaveLength(1)
+
+    // Close menu via trigger: does not rewrite --dsh-select-menu-max.
+    fireEvent.click(trigger)
+    expect(setPropertySpy.mock.calls.filter(([prop]) => prop === '--dsh-select-menu-max')).toHaveLength(1)
+
+    // Reopen menu at the same geometry: skips redundant setProperty call.
+    fireEvent.click(trigger)
+    expect(setPropertySpy.mock.calls.filter(([prop]) => prop === '--dsh-select-menu-max')).toHaveLength(1)
   })
 })

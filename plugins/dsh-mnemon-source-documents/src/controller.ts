@@ -2,29 +2,47 @@ import { createHash } from 'node:crypto'
 import {
   closeSync,
   existsSync,
+  fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
+  readSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import type { BigIntStats } from 'node:fs'
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import type { DocumentCapacityPlan, DocumentMutation, DocumentMutationResult, DocumentRecord, DocumentSearchResult, DocumentSnapshot, DocumentStatus, DocumentView } from './contracts.ts'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import type { DocumentCapacityPlan, DocumentIndex, DocumentMutation, DocumentMutationResult, DocumentRecord, DocumentSearchResult, DocumentSnapshot, DocumentStatus, DocumentView } from './contracts.ts'
 import { lexicalRequiredMatchCount, lexicalSearchTokens } from './search-tokens.ts'
-import { DOCUMENTS_VERSION, DOCUMENTS_ACTIVE_LIMIT_BYTES } from './contracts.ts'
+import { DOCUMENTS_VERSION, DOCUMENTS_ACTIVE_LIMIT_BYTES, DOCUMENTS_DIRECTORY, DOCUMENTS_INDEX_FILE, DOCUMENTS_LOCK_FILE, DOCUMENTS_LOCK_STALE_MS, DOCUMENT_FILENAME_PATTERN } from './contracts.ts'
 
 const MAX_DOCUMENT_BYTES = 2 * 1024 * 1024
 const LOCK_TIMEOUT_MS = 5_000
-const LOCK_STALE_MS = 30_000
 const LOCK_RETRY_MS = 20
 const MAX_EXCERPT_CACHE_ENTRIES = 2_048
+const INDEX_EXCERPT_READ_BYTES = 16 * 1024
+const LEGACY_MANAGED_PREFIX = ['.mnemon', DOCUMENTS_DIRECTORY].join('/')
 
-interface DocumentIndex {
-  version: typeof DOCUMENTS_VERSION
-  documents: DocumentRecord[]
+interface CachedSearchDocument {
+  identity: string
+  content: string
+  normalizedContent: string
+  excerpt: string
+  fileRevision: string
+}
+
+interface CachedRecordMeta {
+  title: string
+  description: string
+  updatedAt: string
+  normalizedTitle: string
+  normalizedDescription: string
+  updatedAtMs: number
 }
 
 export class DocumentCapacityError extends Error {
@@ -42,7 +60,7 @@ export class DocumentCapacityError extends Error {
 export class DocumentConflictError extends Error {
   readonly code = 'revision-conflict' as const
   constructor() {
-    super('document changed while archival was running; the active copy was preserved')
+    super('document index or content changed; reload before retrying')
     this.name = 'DocumentConflictError'
   }
 }
@@ -71,12 +89,12 @@ function unique(values: readonly string[], maximum: number): string[] {
   return [...new Set(values.map(value => value.trim()).filter(Boolean))].slice(0, maximum)
 }
 
-function hash(value: string): string {
+function hash(value: string | Uint8Array): string {
   return createHash('sha256').update(value).digest('hex')
 }
 
 function indexRevision(index: DocumentIndex): string {
-  return hash(JSON.stringify(index))
+  return hash(JSON.stringify({ version: index.version, documents: index.documents.map(parseRecord) }))
 }
 
 function copyIndex(index: DocumentIndex): DocumentIndex {
@@ -131,9 +149,34 @@ function excerpt(content: string, maximum = 220): string {
   return normalized.length <= maximum ? normalized : `${normalized.slice(0, maximum - 1)}…`
 }
 
-/** Include ctime and identity so restored mtimes and atomic replacements miss. */
 function diskIdentity(stat: BigIntStats): string {
   return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.mode}`
+}
+
+function hasRestoredTime(stat: BigIntStats): boolean {
+  // An atomic rename can advance ctime after a normal write. An mtime
+  // predating this inode signals a preserved timestamp instead.
+  return stat.birthtimeNs > 0n
+    ? stat.mtimeNs < stat.birthtimeNs
+    : stat.ctimeNs - stat.mtimeNs > 1_000_000_000n
+}
+
+function needsIndexExcerpt(record: DocumentRecord): boolean {
+  return record.status === 'active' && record.description.trim() === ''
+}
+
+function readIndexExcerpt(path: string, identity: string): string {
+  const descriptor = openSync(path, 'r')
+  try {
+    if (diskIdentity(fstatSync(descriptor, { bigint: true })) !== identity) return ''
+    const buffer = Buffer.allocUnsafe(INDEX_EXCERPT_READ_BYTES)
+    const bytes = readSync(descriptor, buffer, 0, buffer.length, 0)
+    const prefix = new TextDecoder().decode(buffer.subarray(0, bytes), { stream: bytes === buffer.length }).replace(/\r\n/gu, '\n')
+    if (prefix.startsWith('---\n') && !prefix.includes('\n---\n', 4)) return ''
+    return excerpt(documentBody(prefix))
+  } finally {
+    closeSync(descriptor)
+  }
 }
 
 function sleepSync(milliseconds: number): void {
@@ -167,7 +210,21 @@ function parseRecord(value: unknown): DocumentRecord | undefined {
   }
 }
 
-/** Project-scoped control plane for managed active and cold document copies. */
+function codedError(code: string, message: string): Error {
+  return Object.assign(new Error(message), { code })
+}
+
+function workspaceIdentity(root: string): string | undefined {
+  try {
+    const stat = statSync(root, { bigint: true })
+    return stat.isDirectory() ? `${stat.dev}:${stat.ino}:${stat.birthtimeNs}` : undefined
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined
+    throw error
+  }
+}
+
 export class DocumentController {
   readonly workspaceRoot: string
   readonly storageRoot: string
@@ -177,9 +234,13 @@ export class DocumentController {
   readonly indexPath: string
   readonly lockPath: string
   private readonly managedRelativePrefix: string
+  private readonly managedRoot: string
   private queue: Promise<unknown> = Promise.resolve()
-  private readonly excerpts = new Map<string, { identity: string; value: string }>()
-  private indexCache: { identity: string; index: DocumentIndex; revision: string } | undefined
+  private readonly excerpts = new Map<string, { identity: string; value: string; digest?: string }>()
+  private readonly indexExcerpts = new Map<string, { identity: string; value: string; digest?: string }>()
+  private readonly searchDocuments = new Map<string, CachedSearchDocument>()
+  private readonly recordMeta = new Map<string, CachedRecordMeta>()
+  private indexCache: { identity: string; digest?: string; index: DocumentIndex; revision: string } | undefined
   private readonly indexRevisions = new WeakMap<DocumentIndex, string>()
 
   constructor(
@@ -189,15 +250,16 @@ export class DocumentController {
     storageRoot?: string,
   ) {
     this.workspaceRoot = resolve(workspaceRoot)
-    if (!existsSync(this.workspaceRoot) || !statSync(this.workspaceRoot).isDirectory()) throw new Error(`document workspace is unavailable: ${this.workspaceRoot}`)
+    if (workspaceIdentity(this.workspaceRoot) === undefined) throw codedError('workspace-unavailable', `document workspace is unavailable: ${this.workspaceRoot}`)
     if (!Number.isSafeInteger(limitBytes) || limitBytes < 1) throw new Error('active document limit must be a positive integer')
     this.storageRoot = storageRoot === undefined ? join(this.workspaceRoot, '.mnemon') : resolve(storageRoot)
-    this.managedRelativePrefix = storageRoot === undefined ? ['.mnemon', 'documents'].join('/') : 'documents'
-    this.directory = join(this.storageRoot, 'documents')
+    this.managedRelativePrefix = storageRoot === undefined ? LEGACY_MANAGED_PREFIX : DOCUMENTS_DIRECTORY
+    this.directory = join(this.storageRoot, DOCUMENTS_DIRECTORY)
+    this.managedRoot = `${resolve(this.directory)}${sep}`
     this.activeDirectory = join(this.directory, 'active')
     this.archivedDirectory = join(this.directory, 'archived')
-    this.indexPath = join(this.directory, 'index.json')
-    this.lockPath = join(this.directory, '.index.lock')
+    this.indexPath = join(this.directory, DOCUMENTS_INDEX_FILE)
+    this.lockPath = join(this.directory, DOCUMENTS_LOCK_FILE)
     this.initialize()
   }
 
@@ -205,9 +267,8 @@ export class DocumentController {
     return this.withLock(() => this.snapshotUnlocked(this.readIndex()))
   }
 
-  /** Source facts and read-grant membership need metadata, not every document body. */
-  catalog(): DocumentSnapshot {
-    return this.withLock(() => this.snapshotUnlocked(this.readIndex(), false))
+  catalog(includeIndexExcerpts = false): DocumentSnapshot {
+    return this.withLock(() => this.snapshotUnlocked(this.readIndex(), includeIndexExcerpts ? 'index' : false))
   }
 
   revision(): string {
@@ -239,6 +300,9 @@ export class DocumentController {
           contentHash: hash(content), sizeBytes: 0, memoryBodyIds: [],
         }
         projected = used + Buffer.byteLength(renderDocument(record, content), 'utf8')
+      } else if (request.action === 'delete') {
+        const current = this.requireDocument(index, request.id)
+        return { projected: used - (current.status === 'active' ? current.sizeBytes : 0), limit: this.limitBytes, fits: true, candidates: [] }
       } else {
         const current = this.requireDocument(index, request.id)
         if (current.status !== 'active') throw new Error('archived documents are immutable; create a new active revision instead')
@@ -265,42 +329,53 @@ export class DocumentController {
     const operation = this.queue.then(() => this.withLock(() => {
       const index = this.readIndex()
       const normalized = query.trim().normalize('NFKC').toLocaleLowerCase()
-      const tokens = lexicalSearchTokens(normalized)
+      const tokens = normalized === '' ? [] : lexicalSearchTokens(normalized)
       const requiredTokenMatches = lexicalRequiredMatchCount(tokens)
       const includeArchived = options.includeArchived === true
       const limit = Math.max(1, Math.min(50, Math.trunc(options.limit ?? 20)))
       const allowedIds = options.allowedIds === undefined ? undefined : new Set(options.allowedIds)
-      const ranked = index.documents
-        .filter(record => allowedIds === undefined || allowedIds.has(record.id))
-        .filter(record => includeArchived || record.status === 'active')
-        .map(record => {
-          const view = this.view(record)
-          const title = view.title.normalize('NFKC').toLocaleLowerCase()
-          const description = view.description.normalize('NFKC').toLocaleLowerCase()
-          const content = view.content.normalize('NFKC').toLocaleLowerCase()
-          let score = normalized === '' ? 1 : title.includes(normalized) ? 12 : description.includes(normalized) ? 7 : content.includes(normalized) ? 4 : 0
-          let tokenMatches = 0
-          for (const token of tokens) {
-            const titleMatch = title.includes(token)
-            const descriptionMatch = description.includes(token)
-            const contentMatch = content.includes(token)
-            if (titleMatch || descriptionMatch || contentMatch) tokenMatches += 1
-            score += titleMatch ? 4 : descriptionMatch ? 2 : contentMatch ? 1 : 0
-          }
-          return { result: { ...view, score }, tokenMatches }
-        })
-        .filter(candidate => normalized === '' || (candidate.result.score > 0 && candidate.tokenMatches >= requiredTokenMatches))
-        .sort((left, right) => right.result.score - left.result.score || Date.parse(right.result.updatedAt) - Date.parse(left.result.updatedAt))
-        .slice(0, limit)
-        .map(({ result }) => ({ ...result, excerpt: excerpt(result.content) }))
+      const candidates: Array<{ record: DocumentRecord; body: CachedSearchDocument; score: number; updatedAtMs: number }> = []
+      for (const record of index.documents) {
+        if (allowedIds !== undefined && !allowedIds.has(record.id)) continue
+        if (!includeArchived && record.status !== 'active') continue
+        const body = this.searchEntry(record)
+        if (body === undefined) continue
+        const meta = this.metaFor(record)
+        const title = meta.normalizedTitle
+        const description = meta.normalizedDescription
+        const content = body.normalizedContent
+        let score = normalized === '' ? 1 : title.includes(normalized) ? 12 : description.includes(normalized) ? 7 : content.includes(normalized) ? 4 : 0
+        let tokenMatches = 0
+        for (const token of tokens) {
+          const titleMatch = title.includes(token)
+          const descriptionMatch = description.includes(token)
+          const contentMatch = content.includes(token)
+          if (titleMatch || descriptionMatch || contentMatch) tokenMatches += 1
+          score += titleMatch ? 4 : descriptionMatch ? 2 : contentMatch ? 1 : 0
+        }
+        if (normalized !== '' && (score <= 0 || tokenMatches < requiredTokenMatches)) continue
+        candidates.push({ record, body, score, updatedAtMs: meta.updatedAtMs })
+      }
+      candidates.sort((left, right) => right.score - left.score || right.updatedAtMs - left.updatedAtMs)
+      const ranked = candidates.slice(0, limit).map(({ record, body, score }) => ({
+        ...record,
+        content: body.content,
+        fileRevision: body.fileRevision,
+        score,
+        excerpt: body.excerpt,
+      }))
       if (ranked.length > 0) {
         const accessedAt = this.now().toISOString()
         const ids = new Set(ranked.map(result => result.id))
-        index.documents = index.documents.map(record => ids.has(record.id) ? { ...record, lastAccessedAt: accessedAt } : record)
-        this.persistIndex(index)
+        let changed = false
+        index.documents = index.documents.map(record => {
+          if (!ids.has(record.id) || record.lastAccessedAt === accessedAt) return record
+          changed = true
+          return { ...record, lastAccessedAt: accessedAt }
+        })
+        if (changed) this.persistIndex(index)
       }
-      const result = { query: query.trim(), includeArchived, total: ranked.length, generatedAt: this.now().toISOString(), results: ranked }
-      return result
+      return { query: query.trim(), includeArchived, total: ranked.length, generatedAt: this.now().toISOString(), results: ranked }
     }))
     this.queue = operation.catch(() => undefined)
     return operation
@@ -310,6 +385,10 @@ export class DocumentController {
     const operation = this.queue.then(() => this.withLock(() => this.mutateLocked(request, expectedRevision)))
     this.queue = operation.catch(() => undefined)
     return operation
+  }
+
+  deleteDocument(id: string, expectedRevision: string, fileRevision: string): Promise<DocumentMutationResult> {
+    return this.mutate({ action: 'delete', id, fileRevision }, expectedRevision)
   }
 
   archive(id: string, expectedRevision: number, details: { summary: string; memoryBodyIds: string[] }): Promise<DocumentMutationResult> {
@@ -335,16 +414,18 @@ export class DocumentController {
       const rendered = renderDocument(updated, content)
       updated.sizeBytes = Buffer.byteLength(rendered, 'utf8')
       const destination = this.pathFor(updated)
-      renameSync(source, destination)
+      this.atomicWrite(destination, rendered)
       try {
-        writeFileSync(destination, rendered, 'utf8')
         index.documents = index.documents.map(record => record.id === id ? updated : record)
         this.persistIndex(index)
       } catch (error) {
-        if (existsSync(destination)) renameSync(destination, source)
+        rmSync(destination, { force: true })
         throw error
       }
-      return { success: true, action: 'archived', document: { ...updated, content }, snapshot: this.snapshotUnlocked(index) }
+      rmSync(source, { force: true })
+      this.excerpts.delete(source)
+      this.searchDocuments.delete(source)
+      return { success: true, action: 'archived', document: { ...updated, content, fileRevision: hash(rendered) }, snapshot: this.snapshotUnlocked(index) }
     }))
     this.queue = operation.catch(() => undefined)
     return operation
@@ -353,6 +434,35 @@ export class DocumentController {
   private mutateLocked(request: DocumentMutation, expectedRevision?: string): DocumentMutationResult {
     const index = this.readIndex()
     if (expectedRevision !== undefined && this.revisionOf(index) !== expectedRevision) throw new DocumentConflictError()
+    if (request.action === 'delete') {
+      if (expectedRevision === undefined || expectedRevision === '') throw new Error('Documents deletion requires an index revision')
+      const current = this.requireDocument(index, request.id)
+      const path = this.pathFor(current)
+      const root = realpathSync(this.storageRoot)
+      if (!DOCUMENT_FILENAME_PATTERN.test(current.filename)
+        || path !== join(this.directory, current.status, current.filename)
+        || index.documents.some(record => record !== current && this.pathFor(record) === path)
+        || realpathSync(dirname(path)) !== join(root, DOCUMENTS_DIRECTORY, current.status)) {
+        throw new Error('document index contains an unsafe managed path')
+      }
+      if (!lstatSync(path).isFile()) throw new Error('Documents deletion requires a regular managed file')
+      const original = readFileSync(path)
+      if (typeof request.fileRevision !== 'string' || request.fileRevision === '') throw new Error('Documents deletion requires the current file revision')
+      const fileRevision = hash(original)
+      if (fileRevision !== request.fileRevision) throw new DocumentConflictError()
+      unlinkSync(path)
+      index.documents = index.documents.filter(record => record.id !== current.id)
+      try {
+        this.persistIndex(index)
+      } catch (error) {
+        this.atomicWrite(path, original)
+        throw error
+      }
+      this.excerpts.delete(path)
+      this.searchDocuments.delete(path)
+      this.recordMeta.delete(current.id)
+      return { success: true, action: 'deleted', document: { ...current, content: documentBody(original.toString('utf8')), fileRevision }, snapshot: this.snapshotUnlocked(index) }
+    }
     const now = this.now().toISOString()
     if (request.action === 'create') {
       const title = normalizeLine(request.title, 'document title', 160, true)
@@ -371,10 +481,10 @@ export class DocumentController {
       const rendered = renderDocument(record, content)
       record.sizeBytes = Buffer.byteLength(rendered, 'utf8')
       this.assertCapacity(index, record.sizeBytes)
-      this.persistDocument(record, content)
+      this.persistDocument(record, rendered)
       index.documents.push(record)
       this.persistIndex(index)
-      return { success: true, action: 'created', document: { ...record, content }, snapshot: this.snapshotUnlocked(index) }
+      return { success: true, action: 'created', document: { ...record, content, fileRevision: hash(rendered) }, snapshot: this.snapshotUnlocked(index) }
     }
 
     const current = this.requireDocument(index, request.id)
@@ -394,10 +504,10 @@ export class DocumentController {
     const rendered = renderDocument(updated, content)
     updated.sizeBytes = Buffer.byteLength(rendered, 'utf8')
     this.assertCapacity(index, updated.sizeBytes - current.sizeBytes, current.id)
-    this.persistDocument(updated, content)
+    this.persistDocument(updated, rendered)
     index.documents = index.documents.map(record => record.id === current.id ? updated : record)
     this.persistIndex(index)
-    return { success: true, action: 'updated', document: { ...updated, content }, snapshot: this.snapshotUnlocked(index) }
+    return { success: true, action: 'updated', document: { ...updated, content, fileRevision: hash(rendered) }, snapshot: this.snapshotUnlocked(index) }
   }
 
   private initialize(): void {
@@ -408,26 +518,29 @@ export class DocumentController {
   }
 
   private readIndex(): DocumentIndex {
-    const identity = diskIdentity(statSync(this.indexPath, { bigint: true }))
-    if (this.indexCache?.identity === identity) {
+    // A same-size rewrite with restored mtime can share the same filesystem ctime tick.
+    // Recheck the bytes for restored mtimes, keeping ordinary warm reads metadata-only.
+    const stat = statSync(this.indexPath, { bigint: true })
+    const identity = diskIdentity(stat)
+    const restored = hasRestoredTime(stat)
+    const bytes = restored ? readFileSync(this.indexPath) : undefined
+    const digest = bytes && hash(bytes)
+    if (this.indexCache?.identity === identity && this.indexCache.digest === digest) {
       const index = copyIndex(this.indexCache.index)
       this.indexRevisions.set(index, this.indexCache.revision)
       return index
     }
     this.indexCache = undefined
-    const raw = JSON.parse(readFileSync(this.indexPath, 'utf8')) as unknown
-    if (!isRecord(raw) || raw.version !== DOCUMENTS_VERSION || !Array.isArray(raw.documents)) throw new Error(`invalid document index: ${this.indexPath}`)
+    const raw = JSON.parse(bytes ? bytes.toString('utf8') : readFileSync(this.indexPath, 'utf8')) as unknown
+    if (!isRecord(raw) || raw.version !== DOCUMENTS_VERSION || !Array.isArray(raw.documents)) throw codedError('invalid-index', `invalid document index: ${this.indexPath}`)
     const documents = raw.documents.map(parseRecord)
-    if (documents.some(record => record === undefined)) throw new Error(`invalid document record in ${this.indexPath}`)
+    if (documents.some(record => record === undefined)) throw codedError('invalid-index', `invalid document record in ${this.indexPath}`)
     const index: DocumentIndex = { version: DOCUMENTS_VERSION, documents: documents as DocumentRecord[] }
     const revision = indexRevision(index)
     this.indexRevisions.set(index, revision)
-    try {
-      if (diskIdentity(statSync(this.indexPath, { bigint: true })) === identity) {
-        // Never expose cached mutable records/arrays through controller results.
-        this.indexCache = { identity, index: copyIndex(index), revision }
-      }
-    } catch { /* Do not cache an index concurrently removed by an external writer. */ }
+    if (diskIdentity(statSync(this.indexPath, { bigint: true })) === identity) {
+      this.indexCache = { identity, ...(digest ? { digest } : {}), index: copyIndex(index), revision }
+    }
     return index
   }
 
@@ -435,23 +548,26 @@ export class DocumentController {
     return this.indexRevisions.get(index) ?? indexRevision(index)
   }
 
-  private snapshotUnlocked(index: DocumentIndex, includeExcerpts = true): DocumentSnapshot {
-    // Fix admission before scanning: FIFO insertion on every overflow miss
-    // would evict the next body and make every subsequent full scan miss.
-    const cachedPaths = includeExcerpts ? index.documents.slice(0, MAX_EXCERPT_CACHE_ENTRIES).map(record => this.pathFor(record)) : undefined
+  private snapshotUnlocked(index: DocumentIndex, includeExcerpts: boolean | 'index' = true): DocumentSnapshot {
+    const cache = includeExcerpts === 'index' ? this.indexExcerpts : this.excerpts
+    const excerptRecords = includeExcerpts === 'index' ? index.documents.filter(needsIndexExcerpt) : index.documents
+    const cachedPaths = includeExcerpts === false ? undefined
+      : excerptRecords.slice(0, MAX_EXCERPT_CACHE_ENTRIES).map(record => this.pathFor(record))
     const eligiblePaths = cachedPaths === undefined ? undefined : new Set(cachedPaths)
     if (eligiblePaths !== undefined) {
-      for (const path of this.excerpts.keys()) if (!eligiblePaths.has(path)) this.excerpts.delete(path)
+      for (const path of cache.keys()) if (!eligiblePaths.has(path)) cache.delete(path)
     }
     const documents = index.documents.map((record, position) => {
-      const path = cachedPaths?.[position] ?? this.pathFor(record)
+      const path = (includeExcerpts === true ? cachedPaths?.[position] : undefined) ?? this.pathFor(record)
+      const indexExcerpt = includeExcerpts === 'index' && needsIndexExcerpt(record)
       let stat: BigIntStats
-      try { stat = statSync(path, { bigint: true }) }
+      try { stat = indexExcerpt ? lstatSync(path, { bigint: true }) : statSync(path, { bigint: true }) }
       catch {
-        this.excerpts.delete(path)
+        cache.delete(path)
         return { ...record, healthy: false, excerpt: '' }
       }
-      return { ...record, healthy: true, excerpt: includeExcerpts ? this.bodyExcerpt(record, path, stat, eligiblePaths!.has(path)) : '' }
+      const sample = includeExcerpts === true || indexExcerpt && stat.isFile()
+      return { ...record, healthy: true, excerpt: sample ? this.bodyExcerpt(record, path, stat, eligiblePaths!.has(path), indexExcerpt) : '' }
     })
     const active = documents.filter(record => record.status === 'active')
     return {
@@ -469,21 +585,35 @@ export class DocumentController {
     }
   }
 
-  /** Cache only presentation excerpts; reads/search and each health check stay live. */
-  private bodyExcerpt(record: DocumentRecord, path: string, stat: BigIntStats, cacheable: boolean): string {
-    if (!cacheable) return excerpt(this.readBody(record))
+  private bodyExcerpt(record: DocumentRecord, path: string, stat: BigIntStats, cacheable: boolean, indexExcerpt: boolean): string {
     const identity = diskIdentity(stat)
-    const cached = this.excerpts.get(path)
-    if (cached?.identity === identity) return cached.value
-    this.excerpts.delete(path)
-    const value = excerpt(this.readBody(record))
-    // An out-of-band writer may replace the body between stat and read. Return
-    // the observed body, but never stamp it with an unrelated file's identity.
+    const cache = indexExcerpt ? this.indexExcerpts : this.excerpts
+    const cached = cacheable ? cache.get(path) : undefined
+    // Restored mtimes can hide a rewrite within one ctime tick. Keep the fast
+    // path for normal writes and preserve the bounded read for index excerpts.
+    const restoredTime = hasRestoredTime(stat)
+    if (cached?.identity === identity && !restoredTime) return cached.value
+    cache.delete(path)
+    let value: string
+    let digest: string | undefined
+    try {
+      const raw = restoredTime && !indexExcerpt ? readFileSync(path) : undefined
+      if (raw) digest = hash(raw)
+      if (digest && cached?.identity === identity && cached.digest === digest) {
+        cache.set(path, cached)
+        return cached.value
+      }
+      value = indexExcerpt ? readIndexExcerpt(path, identity) : excerpt(this.readBody(record, raw))
+    } catch (error) {
+      if (indexExcerpt) return ''
+      throw error
+    }
+    if (!cacheable) return value
     try {
       if (diskIdentity(statSync(path, { bigint: true })) === identity) {
-        this.excerpts.set(path, { identity, value })
+        cache.set(path, { identity, value, ...(digest ? { digest } : {}) })
       }
-    } catch { /* The next snapshot will observe a removed/inaccessible body. */ }
+    } catch { }
     return value
   }
 
@@ -519,41 +649,136 @@ export class DocumentController {
     return [this.managedRelativePrefix, status, basename(filename)].join('/')
   }
 
+  private metaFor(record: DocumentRecord): CachedRecordMeta {
+    const cached = this.recordMeta.get(record.id)
+    if (cached !== undefined && cached.title === record.title && cached.description === record.description && cached.updatedAt === record.updatedAt) {
+      return cached
+    }
+    const computed: CachedRecordMeta = {
+      title: record.title,
+      description: record.description,
+      updatedAt: record.updatedAt,
+      normalizedTitle: record.title.normalize('NFKC').toLocaleLowerCase(),
+      normalizedDescription: record.description.normalize('NFKC').toLocaleLowerCase(),
+      updatedAtMs: Date.parse(record.updatedAt),
+    }
+    if (!this.recordMeta.has(record.id) && this.recordMeta.size >= MAX_EXCERPT_CACHE_ENTRIES) {
+      const oldest = this.recordMeta.keys().next().value
+      if (oldest !== undefined) this.recordMeta.delete(oldest)
+    }
+    this.recordMeta.set(record.id, computed)
+    return computed
+  }
+
+  private searchEntry(record: DocumentRecord): CachedSearchDocument | undefined {
+    const path = this.pathFor(record)
+    let stat: BigIntStats
+    try {
+      stat = statSync(path, { bigint: true })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.excerpts.delete(path)
+        this.searchDocuments.delete(path)
+        return undefined
+      }
+      throw error
+    }
+    if (!stat.isFile()) {
+      this.searchDocuments.delete(path)
+      const view = this.view(record)
+      return {
+        identity: '',
+        content: view.content,
+        normalizedContent: view.content.normalize('NFKC').toLocaleLowerCase(),
+        excerpt: excerpt(view.content),
+        fileRevision: view.fileRevision!,
+      }
+    }
+    const identity = diskIdentity(stat)
+    const cached = this.searchDocuments.get(path)
+    if (cached?.identity === identity && !hasRestoredTime(stat)) {
+      this.searchDocuments.delete(path)
+      this.searchDocuments.set(path, cached)
+      return cached
+    }
+    this.searchDocuments.delete(path)
+    let raw: Buffer<ArrayBuffer>
+    try {
+      raw = readFileSync(path)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.excerpts.delete(path)
+        return undefined
+      }
+      throw error
+    }
+    const fileRevision = hash(raw)
+    if (cached?.identity === identity && cached.fileRevision === fileRevision) {
+      this.searchDocuments.set(path, cached)
+      return cached
+    }
+    const content = this.readBody(record, raw)
+    const loaded: CachedSearchDocument = {
+      identity,
+      content,
+      normalizedContent: content.normalize('NFKC').toLocaleLowerCase(),
+      excerpt: excerpt(content),
+      fileRevision,
+    }
+    try {
+      if (diskIdentity(statSync(path, { bigint: true })) === identity) {
+        if (this.searchDocuments.size >= MAX_EXCERPT_CACHE_ENTRIES) {
+          const oldest = this.searchDocuments.keys().next().value
+          if (oldest !== undefined) this.searchDocuments.delete(oldest)
+        }
+        this.searchDocuments.set(path, loaded)
+      }
+    } catch { }
+    return loaded
+  }
+
   private pathFor(record: Pick<DocumentRecord, 'relativePath'>): string {
-    const legacyPrefix = ['.mnemon', 'documents'].join('/')
-    const relativePath = record.relativePath === legacyPrefix || record.relativePath.startsWith(`${legacyPrefix}/`)
+    const relativePath = record.relativePath === LEGACY_MANAGED_PREFIX || record.relativePath.startsWith(`${LEGACY_MANAGED_PREFIX}/`)
       ? record.relativePath.slice('.mnemon/'.length)
       : record.relativePath
     const path = resolve(this.storageRoot, relativePath)
-    const managedRoot = `${resolve(this.directory)}${sep}`
-    if (!path.startsWith(managedRoot)) throw new Error('document index contains an unsafe managed path')
+    if (!path.startsWith(this.managedRoot)) throw new Error('document index contains an unsafe managed path')
     return path
   }
 
-  private readBody(record: DocumentRecord): string {
-    return documentBody(readFileSync(this.pathFor(record), 'utf8'))
+  private readBody(record: DocumentRecord, raw = readFileSync(this.pathFor(record))): string {
+    return documentBody(raw.toString('utf8'))
   }
 
   private view(record: DocumentRecord): DocumentView {
-    return { ...record, content: this.readBody(record) }
+    const raw = readFileSync(this.pathFor(record))
+    return { ...record, content: this.readBody(record, raw), fileRevision: hash(raw) }
   }
 
-  private persistDocument(record: DocumentRecord, content: string): void {
-    this.atomicWrite(this.pathFor(record), renderDocument(record, content))
+  private persistDocument(record: DocumentRecord, rendered: string): void {
+    this.atomicWrite(this.pathFor(record), rendered)
   }
 
   private persistIndex(index: DocumentIndex): void {
-    // This working copy has changed. A failed write must not publish its data
-    // or revision through the cache; successful writes are observed from disk.
     this.indexCache = undefined
     this.indexRevisions.delete(index)
-    this.atomicWrite(this.indexPath, `${JSON.stringify(index, null, 2)}\n`)
+    const serialized = `${JSON.stringify(index, null, 2)}\n`
+    this.atomicWrite(this.indexPath, serialized)
+    const revision = indexRevision(index)
+    this.indexRevisions.set(index, revision)
+    const identity = diskIdentity(statSync(this.indexPath, { bigint: true }))
+    this.indexCache = { identity, index: copyIndex(index), revision }
   }
 
-  private atomicWrite(path: string, content: string): void {
+  private atomicWrite(path: string, content: string | Uint8Array): void {
     const temporary = `${path}.${process.pid}.${crypto.randomUUID()}.tmp`
-    writeFileSync(temporary, content, { encoding: 'utf8', mode: 0o600 })
-    renameSync(temporary, path)
+    try {
+      if (typeof content === 'string') writeFileSync(temporary, content, { encoding: 'utf8', mode: 0o600 })
+      else writeFileSync(temporary, content, { mode: 0o600 })
+      renameSync(temporary, path)
+    } finally {
+      rmSync(temporary, { force: true })
+    }
   }
 
   private withLock<T>(callback: () => T): T {
@@ -566,9 +791,9 @@ export class DocumentController {
         const code = (error as NodeJS.ErrnoException).code
         if (code !== 'EEXIST') throw error
         try {
-          if (Date.now() - statSync(this.lockPath).mtimeMs > LOCK_STALE_MS) rmSync(this.lockPath, { force: true })
+          if (Date.now() - statSync(this.lockPath).mtimeMs > DOCUMENTS_LOCK_STALE_MS) rmSync(this.lockPath, { force: true })
         } catch {}
-        if (Date.now() >= deadline) throw new Error(`timed out waiting for document lock: ${this.lockPath}`)
+        if (Date.now() >= deadline) throw codedError('lock-timeout', `timed out waiting for document lock: ${this.lockPath}`)
         sleepSync(LOCK_RETRY_MS)
       }
     }
@@ -581,9 +806,8 @@ export class DocumentController {
   }
 }
 
-/** Resolves one cached controller per canonical DSH workspace. */
 export class DocumentManager {
-  private readonly controllers = new Map<string, DocumentController>()
+  private readonly controllers = new Map<string, { identity: string; controller: DocumentController }>()
 
   constructor(
     private readonly limitBytes = DOCUMENTS_ACTIVE_LIMIT_BYTES,
@@ -592,14 +816,24 @@ export class DocumentManager {
   ) {}
 
   forWorkspace(workspaceRoot: string): DocumentController {
+    const controller = this.findWorkspace(workspaceRoot)
+    if (controller === undefined) throw codedError('workspace-unavailable', `document workspace is unavailable: ${resolve(workspaceRoot)}`)
+    return controller
+  }
+
+  findWorkspace(workspaceRoot: string): DocumentController | undefined {
     const root = resolve(workspaceRoot)
     const storageRoot = this.storageRoot?.()
     const key = storageRoot === undefined ? root : `${resolve(storageRoot)}\0${root}`
-    let controller = this.controllers.get(key)
-    if (controller === undefined) {
-      controller = new DocumentController(root, this.limitBytes, this.now, storageRoot)
-      this.controllers.set(key, controller)
+    const identity = workspaceIdentity(root)
+    if (identity === undefined) {
+      this.controllers.delete(key)
+      return undefined
     }
+    const cached = this.controllers.get(key)
+    if (cached?.identity === identity) return cached.controller
+    const controller = new DocumentController(root, this.limitBytes, this.now, storageRoot)
+    this.controllers.set(key, { identity, controller })
     return controller
   }
 }

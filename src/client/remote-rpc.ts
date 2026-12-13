@@ -6,15 +6,21 @@ import {
   MNEMON_REMOTE_CHANNEL,
   MNEMON_REMOTE_PACK_ENDPOINT,
   MNEMON_REMOTE_READ_ENDPOINT,
+  MNEMON_REMOTE_REVIEW_ENDPOINT,
   MNEMON_REMOTE_SETTINGS_ENDPOINT,
+  MNEMON_REMOTE_SYNC_ENDPOINT,
   MNEMON_REMOTE_VIEW_ENDPOINT,
   MNEMON_REMOTE_VIEW_WRITE_ENDPOINT,
   MNEMON_REMOTE_WRITE_ENDPOINT,
+  MNEMON_REVIEW_CHANNEL,
   MNEMON_SETTINGS_CHANNEL,
+  MNEMON_SYNC_CHANNEL,
   MNEMON_VIEW_CHANNEL,
   MNEMON_VIEW_WRITE_CHANNEL,
   MNEMON_WRITE_CHANNEL,
   type ClientConnectionHandle,
+  type MnemonRpcChannel,
+  type MnemonRpcEndpoint,
 } from '../host/protocol.ts'
 
 type ClientRpcResult = Awaited<ReturnType<ClientConnectionHandle['rpc']['call']>>
@@ -24,6 +30,8 @@ const REMOTE_ENDPOINT = new Map<string, string>([
   [MNEMON_ACTIVATION_CHANNEL, MNEMON_REMOTE_ACTIVATION_ENDPOINT],
   [MNEMON_WRITE_CHANNEL, MNEMON_REMOTE_WRITE_ENDPOINT],
   [MNEMON_PACK_CHANNEL, MNEMON_REMOTE_PACK_ENDPOINT],
+  [MNEMON_SYNC_CHANNEL, MNEMON_REMOTE_SYNC_ENDPOINT],
+  [MNEMON_REVIEW_CHANNEL, MNEMON_REMOTE_REVIEW_ENDPOINT],
   [MNEMON_SETTINGS_CHANNEL, MNEMON_REMOTE_SETTINGS_ENDPOINT],
   [MNEMON_VIEW_CHANNEL, MNEMON_REMOTE_VIEW_ENDPOINT],
   [MNEMON_VIEW_WRITE_CHANNEL, MNEMON_REMOTE_VIEW_WRITE_ENDPOINT],
@@ -45,22 +53,75 @@ function isLoopbackHostname(hostname: string): boolean {
     && parts.every(part => /^\d{1,3}$/.test(part) && Number(part) <= 255)
 }
 
-/**
- * A window the application serves itself, such as DSH Desktop's
- * `dsh-app://app/`, runs beside its Host rather than across a network.
- */
+export interface RemoteAccessCapability {
+  readonly isOwner?: boolean | (() => boolean)
+  readonly owner?: boolean
+  readonly principal?: string
+  readonly state?: { readonly owner?: boolean; readonly snapshot?: { readonly kind?: string } }
+  getSnapshot?(): { isOwner?: boolean; owner?: boolean; principal?: string } | undefined
+  source?(kind: string, id: string, action: string): { allowed?: boolean; isOwner?: boolean; getSnapshot?(): boolean } | boolean | undefined
+}
+
+const connectionRemoteAccess = new WeakMap<ClientConnectionHandle, RemoteAccessCapability>()
+
+export function bindConnectionRemoteAccess(
+  connection: ClientConnectionHandle,
+  capability: RemoteAccessCapability | undefined,
+): () => void {
+  if (capability === undefined) {
+    connectionRemoteAccess.delete(connection)
+    return () => {}
+  }
+  connectionRemoteAccess.set(connection, capability)
+  return () => {
+    if (connectionRemoteAccess.get(connection) === capability) {
+      connectionRemoteAccess.delete(connection)
+    }
+  }
+}
+
+function resolveRemoteOwnerState(capability: RemoteAccessCapability | undefined): boolean | undefined {
+  if (capability === undefined) return undefined
+  const directOwner = typeof capability.isOwner === 'function' ? capability.isOwner() : (capability.isOwner ?? capability.owner)
+  if (typeof directOwner === 'boolean') return directOwner
+  if (typeof capability.principal === 'string') return capability.principal === 'owner'
+  if (typeof capability.getSnapshot === 'function') {
+    const snapshot = capability.getSnapshot()
+    if (typeof snapshot?.isOwner === 'boolean') return snapshot.isOwner
+    if (typeof snapshot?.owner === 'boolean') return snapshot.owner
+    if (typeof snapshot?.principal === 'string') return snapshot.principal === 'owner'
+  }
+  const internalKind = capability.state?.snapshot?.kind
+  if (internalKind === 'owner') return true
+  if (internalKind === 'granted') return false
+  if (internalKind !== 'closed' && typeof capability.source === 'function') {
+    const probe = capability.source('\u0000global', '', '__dsh_owner_probe__')
+    if (typeof probe === 'boolean') return probe
+    if (probe !== null && typeof probe === 'object') {
+      if (typeof probe.getSnapshot === 'function') return Boolean(probe.getSnapshot())
+      if (typeof probe.isOwner === 'boolean') return probe.isOwner
+      if (typeof probe.allowed === 'boolean') return probe.allowed
+    }
+  }
+  return undefined
+}
+
 function isApplicationPage(page: Location | undefined): boolean {
   const protocol = page?.protocol
   return typeof protocol === 'string' && protocol !== '' && protocol !== 'http:' && protocol !== 'https:'
 }
 
-/**
- * A network page is remote when its hostname or the DSH Connection is not
- * loopback. An application page is local unless DSH declares a transport that
- * does not own the Host, which only a page connected to another machine does.
- */
 export function isRemoteConnection(connection: ClientConnectionHandle): boolean {
   const page = globalThis.location
+  const capability = connectionRemoteAccess.get(connection)
+    ?? (connection as { remoteAccess?: RemoteAccessCapability }).remoteAccess
+  const ownerState = resolveRemoteOwnerState(capability)
+  if (ownerState !== undefined) {
+    if (!ownerState) return true
+    if (isApplicationPage(page)) return false
+    const hostname = page?.hostname
+    return typeof hostname === 'string' && hostname !== '' && !isLoopbackHostname(hostname)
+  }
   if (isApplicationPage(page)) {
     const transport = (globalThis as { __DSH_TRANSPORT__?: { ownsHost?: unknown } }).__DSH_TRANSPORT__
     return transport !== undefined && transport !== null && transport.ownsHost !== true
@@ -70,11 +131,10 @@ export function isRemoteConnection(connection: ClientConnectionHandle): boolean 
   return remotePage || !connection.isLoopback
 }
 
-/** Route only paired remote pages through API Gateway; local clients retain legacy channels. */
-export async function callMnemonRpc(
+export async function callMnemonRpc<Channel extends MnemonRpcChannel>(
   connection: ClientConnectionHandle,
-  channel: string,
-  endpoint: string,
+  channel: Channel,
+  endpoint: MnemonRpcEndpoint<Channel>,
   payload: unknown,
   signal?: AbortSignal,
 ): Promise<ClientRpcResult> {

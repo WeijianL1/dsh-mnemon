@@ -1,13 +1,12 @@
-// Documentation demo: a fictional project's memory, seeded through the public
-// Source contracts, and a scripted model that reads and corrects it with the
-// real View tools. It holds no personal memory and needs the Mnemon CLI for
-// the native Memory Spaces.
 import { realpathSync } from 'node:fs'
 import { MemoryCompositionRunner } from 'dsh-mnemon/testing'
 import * as runtimePlugin from 'dsh-mnemon-source-runtime'
 import * as documentsPlugin from 'dsh-mnemon-source-documents'
 import * as spacesPlugin from 'dsh-mnemon-source-memory-spaces'
 import * as strategyPlugin from 'dsh-mnemon-strategy-default-three-tier'
+import * as skillsPlugin from 'dsh-mnemon-source-skills'
+import { seedDocsDemoSkills, skillsDemoModel } from './docs-demo-skills.mjs'
+import { delegatedCompletion } from './delegated-completion.mjs'
 
 const CONTENT = {
   'zh-CN': {
@@ -71,6 +70,7 @@ const CONTENT = {
       documents.length === 0 ? '' : `\n详见档案${documents.map(title => `《${title}》`).join('、')}。`,
     ].filter(Boolean).join('\n'),
     saved: '已更新工作记忆：结账页目标改为 p75 LCP 低于 2.2 秒。',
+    reviewSkipped: '这段对话没有需要长期保存的新事实。',
     idle: '可以问我 Lumen 的目标、决策或流程，我会先查记忆再回答。',
     assistant: { name: 'Lumen 助手', description: 'Lumen 项目的工程助手（演示数据）。', persona: '你是 Lumen 项目的工程助手。用户用什么语言提问，就用什么语言回答。提到档案或记忆时，用标题或内容称呼，不要写出 id。' },
   },
@@ -135,6 +135,7 @@ const CONTENT = {
       documents.length === 0 ? '' : `\nSee ${documents.map(title => `“${title}”`).join(' and ')} in Documents.`,
     ].filter(Boolean).join('\n'),
     saved: 'Working memory updated: the checkout target is now p75 LCP under 2.2 s.',
+    reviewSkipped: 'Nothing in this checkpoint needs to be kept.',
     idle: 'Ask me about Lumen’s goals, decisions or process; I check memory before answering.',
     assistant: { name: 'Lumen assistant', description: 'Engineering assistant for the Lumen project (demo data).', persona: 'You are the engineering assistant for the Lumen project. Answer in the language the user writes in. Refer to documents and memories by title or content, never by id.' },
   },
@@ -142,18 +143,13 @@ const CONTENT = {
 
 export const DOCS_DEMO_LANGUAGES = Object.keys(CONTENT)
 
-/** The conversation preset the demo shows in place of the test preset. */
 export function docsDemoAssistant(language) {
   const content = CONTENT[language]
   if (content === undefined) throw new Error('Unknown docs demo language: ' + language)
   return content.assistant
 }
 
-/**
- * Seed the demo into a disposable data root before the Host starts, through
- * the Sources' own management operations.
- */
-export async function seedDocsDemo({ dataDir, workspace, language }) {
+export async function seedDocsDemo({ dataDir, workspace, language, skills }) {
   const content = CONTENT[language]
   if (content === undefined) throw new Error('Unknown docs demo language: ' + language)
   const runner = new MemoryCompositionRunner()
@@ -165,7 +161,7 @@ export async function seedDocsDemo({ dataDir, workspace, language }) {
       dataDir, timeoutMs: 20_000, defaultRecallLimit: 20,
       providers: [{ use: 'dsh-mnemon-provider-mnemon-native', instanceId: 'mnemon-native' }],
     } })
-    // The Host names a workspace by its resolved path, as DSH reports it.
+    if (skills !== undefined) await runner.mount(skillsPlugin, { instanceId: 'skills', config: { dataDir, dshHome: skills.dshHome, agentsHome: skills.agentsHome } })
     const scope = { storage: 'global', workspaceId: realpathSync(workspace) }
     const runtime = await runner.managementClient('source:runtime', scope)
     for (const entry of content.user) await runtime.mutate('mutate', { action: 'add', target: 'user', content: entry, importance: 'normal' }, { confirmed: true })
@@ -188,6 +184,10 @@ export async function seedDocsDemo({ dataDir, workspace, language }) {
       for (const memory of space.memories) await spaces.mutate('remember', { ...memory, source: 'user', memoryBodyId: body.id }, { confirmed: true })
       if (!space.active) await spaces.mutate('body-update', { memoryBodyId: body.id, active: false }, { confirmed: true })
     }
+    if (skills !== undefined) {
+      const project = realpathSync(skills.workspace)
+      await seedDocsDemoSkills({ runner, scope: { storage: 'global', workspaceId: project }, workspace: project, catalogDir: skills.catalogDir, language })
+    }
   } finally {
     await runner.dispose()
   }
@@ -196,7 +196,6 @@ export async function seedDocsDemo({ dataDir, workspace, language }) {
 const text = message => typeof message?.content === 'string' ? message.content : (message?.content ?? []).map(block => block.text ?? '').join('\n')
 const parse = message => { try { return JSON.parse(text(message)) } catch { return undefined } }
 
-/** Every string a tool result holds under the given keys, in order. */
 function fields(value, keys, found = []) {
   if (Array.isArray(value)) for (const item of value) fields(item, keys, found)
   else if (value !== null && typeof value === 'object') {
@@ -208,20 +207,23 @@ function fields(value, keys, found = []) {
   return found
 }
 
-/**
- * Script only the model's decisions. The Documents search, the Memory Spaces
- * recall and the working-memory correction run through the Host's real View
- * tools, and the answer is assembled from what they return.
- */
 export function docsDemoModel(language, report) {
   const content = CONTENT[language]
   if (content === undefined) throw new Error('Unknown docs demo language: ' + language)
+  const skills = skillsDemoModel(language, report)
   return request => {
+    const skillReply = skills(request)
+    if (skillReply !== undefined) return skillReply
+    const system = (request.messages ?? []).filter(message => message.role === 'system').map(text).join('\n')
+    if (system.includes('Deep Recall is unavailable after the parent TurnView closes')) {
+      const completion = delegatedCompletion(request)
+      report({ event: 'idle-review', action: 'skipped' })
+      return { name: completion.name, args: completion.wrap({ summary: content.reviewSkipped, action: 'skipped', memoryBodyIds: [], documentIds: [] }) }
+    }
     const messages = request.messages ?? []
     const userIndex = messages.findLastIndex(message => message.role === 'user')
     if (userIndex < 0) return content.idle
     const human = text(messages[userIndex]).split('\n')[0]
-    // DSH titles a session with a separate request that carries no memory protocol.
     if (human.startsWith('Generate the session title')) return content.title
     const results = messages.slice(userIndex + 1).filter(message => message.role === 'tool').map(parse)
     if (content.correction.test(human)) {
@@ -230,7 +232,6 @@ export function docsDemoModel(language, report) {
       return content.saved
     }
     if (!content.question.test(human)) return content.idle
-    // Documents first, then one Recall query and the one refinement the Host allows.
     if (results.length === 0) return { name: 'mnemon_document_search', args: { query: content.documentQuery, limit: 3 } }
     if (results.length <= content.recallQueries.length) return { name: 'mnemon_recall', args: { query: content.recallQueries[results.length - 1], limit: 6 } }
     const prompt = messages.map(text).join('\n')

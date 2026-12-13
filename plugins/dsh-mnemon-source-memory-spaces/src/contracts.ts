@@ -1,19 +1,22 @@
-/**
- * Contracts owned by the Memory Spaces Source, not the Mnemon Core.
- * The canonical model is MemorySpace. Existing memoryBodyId(s), memoryBodies,
- * and related wire fields keep their v0.5.x spelling for installed consumers
- * and persisted Document/Pack lineage; they all refer to memory spaces.
- */
 export type { MemoryJsonValue as JsonValue } from 'dsh-mnemon/contracts'
 import type { MemoryReadGrant } from 'dsh-mnemon/contracts'
 
 export type MemoryProviderId = string
 
+export const NATIVE_PROVIDER_ID = 'mnemon-native'
+
+export const DEFAULT_TIMEOUT_MS = 10_000
+export const DEFAULT_RECALL_LIMIT = 10
+export const DEFAULT_RECALL_QUALITY_POLICY = 'strict-v1'
+
+export function isNativeProvider(provider: { readonly id: MemoryProviderId; readonly typeId?: string | undefined }): boolean {
+  return (provider.typeId ?? provider.id) === NATIVE_PROVIDER_ID
+}
+
 export type MemoryProviderConnectionValue = string | number | boolean
 export type MemoryProviderConnection = Record<string, MemoryProviderConnectionValue>
 
 export interface MemoryProviderIcon {
-  /** Bundled brand token, self-contained image data, or a short text glyph. */
   kind: 'brand' | 'data-url' | 'glyph'
   value: string
 }
@@ -21,18 +24,14 @@ export interface MemoryProviderIcon {
 export interface MemoryProviderConfigOption {
   value: string
   label: string
-  /** Optional Host-provided translation key; clients fall back to label. */
   i18nKey?: string
 }
 
 export interface MemoryProviderConfigField {
   key: string
   label: string
-  /** Optional Host-provided translation key; clients fall back to label. */
   i18nKey?: string
-  /** Service fields are configured once on the dsh-mnemon page under Plugins; memory fields belong to each Memory Space. */
   scope: 'service' | 'memory'
-  /** A reusable local data location presented with the same default/custom scope UI as Mnemon Native. */
   role?: 'global-location'
   input: 'text' | 'url' | 'secret' | 'number' | 'boolean' | 'select' | 'path'
   required: boolean
@@ -45,12 +44,12 @@ export interface MemoryProviderConfigField {
   pattern?: string
   normalize?: 'trim-trailing-slash'
   validationMessage?: string
-  /** Seed an empty service default from this field on the first discovered Memory Space. */
   discoveryDefaultFrom?: string
   options?: MemoryProviderConfigOption[]
 }
 
-export type MemoryPlacementCapability = 'graph' | 'entities' | 'related' | 'exact-write' | 'link' | 'forget'
+export const MEMORY_PLACEMENT_CAPABILITIES = ['graph', 'entities', 'related', 'exact-write', 'link', 'forget'] as const
+export type MemoryPlacementCapability = (typeof MEMORY_PLACEMENT_CAPABILITIES)[number]
 export type MemoryPlacementPreference = 'balanced' | 'local-first' | 'shared-first'
 
 export interface MemoryPlacementRules {
@@ -60,22 +59,17 @@ export interface MemoryPlacementRules {
   preference?: MemoryPlacementPreference
 }
 
-/** Persistent policy for provider selection during Agent-supervised memory distillation. */
 export interface MemoryPersistenceStrategy {
   mode?: 'manual' | 'automatic'
-  /** Fixed provider in manual mode. */
   providerId?: MemoryProviderId
-  /** User-authored guidance used only after hard rules have filtered automatic candidates. */
   prompt?: string
   rules?: MemoryPlacementRules
-  /** Memory-level connection values for providers that may be selected by the policy. */
   providerConnections?: Partial<Record<MemoryProviderId, MemoryProviderConnection>>
 }
 
 export interface ResolvedMemoryPersistenceStrategy {
   mode: 'manual' | 'automatic'
   providerId: MemoryProviderId
-  /** Set when no provider was chosen; manual mode then uses whichever provider is ready. */
   providerDefaulted?: true
   prompt: string
   rules: {
@@ -89,7 +83,6 @@ export interface ResolvedMemoryPersistenceStrategy {
 
 export interface AutomaticMemoryPlacementRequest {
   mode: 'automatic'
-  /** User-authored routing guidance. Hard rules above always take precedence. */
   prompt?: string
   rules?: MemoryPlacementRules
 }
@@ -121,21 +114,17 @@ export interface MemoryProviderCapabilities {
 }
 
 export interface MemoryProviderDescriptor {
-  /** Provider implementation type; omitted when it is identical to id. */
   typeId?: string
   id: MemoryProviderId
   label: string
   icon?: MemoryProviderIcon
   kind: 'local' | 'remote'
-  /** How the provider data scope reacts when DSH switches workspaces. */
   workspaceBinding: 'automatic' | 'optional-override' | 'provider-global'
   summary: string
-  /** Optional Host-provided translation key; clients fall back to summary. */
   summaryI18nKey?: string
   origin: 'native' | 'third-party'
   capabilities: MemoryProviderCapabilities
   fields: MemoryProviderConfigField[]
-  /** Runtime projection: whether this scope has a usable saved service configuration. */
   serviceConfigured?: boolean
 }
 
@@ -145,7 +134,6 @@ export interface MemoryProviderServiceView {
   configured: boolean
   settings: MemoryProviderConnection
   configuredSecrets: string[]
-  /** Present only on the settings RPC so its password inputs can use native reveal/hide behavior. */
   secretValues?: MemoryProviderConnection
 }
 
@@ -176,7 +164,6 @@ export interface MemoryProviderRuntimeStatus {
 
 export interface MemorySpaceProvider {
   id: MemoryProviderId
-  /** Implementation type; differs from id when one module has several child instances. */
   typeId?: string
   label: string
   icon?: MemoryProviderIcon
@@ -220,7 +207,6 @@ export interface CreateMemorySpaceRequest {
   active?: boolean
   providerId?: MemoryProviderId
   connection?: MemoryProviderConnection
-  /** Candidate-specific settings used only while resolving automatic placement. */
   providerConnections?: Partial<Record<MemoryProviderId, MemoryProviderConnection>>
   openViking?: OpenVikingSpaceConnection
   placement?: AutomaticMemoryPlacementRequest
@@ -258,12 +244,8 @@ export const EDGE_TYPES = ['temporal', 'semantic', 'causal', 'entity'] as const 
 export type Intent = 'WHY' | 'WHEN' | 'ENTITY' | 'GENERAL'
 export const INTENTS = ['WHY', 'WHEN', 'ENTITY', 'GENERAL'] as const satisfies readonly Intent[]
 
-export type RecallRelevanceTier = 'high' | 'medium' | 'low' | 'unknown'
+export type RecallRelevanceTier = 'high' | 'medium' | 'ranked' | 'low' | 'unknown'
 
-/**
- * One spelling-insensitive key per entity. The Host's entity index and the Client's graph
- * both count an entity's memories by it, so their numbers agree.
- */
 export function normalizeEntityKey(entity: string): string {
   return entity.normalize('NFKC').trim().toLocaleLowerCase()
 }
@@ -277,11 +259,8 @@ export interface Insight {
   entities?: string[]
   source?: string
   score?: number
-  /** Policy-normalized query relevance; absent for unknown Provider score scales. */
   normalizedScore?: number
-  /** Query relevance assigned by the active deterministic recall quality policy. */
   relevanceTier?: RecallRelevanceTier
-  /** Comparable rank score only when results were fused across providers. */
   federatedScore?: number
   confidence?: string
   intent?: string
@@ -292,9 +271,7 @@ export interface Insight {
   memoryBodyId?: string
   memoryBodyName?: string
   memoryProviderId?: MemoryProviderId
-  /** Provider label captured with the result so Client UI never needs an id catalog. */
   memoryProviderLabel?: string
-  /** Owning Provider capabilities at read time; safe to expose to clients. */
   memoryCapabilities?: MemoryProviderCapabilities
   externalUri?: string
 }
@@ -307,6 +284,7 @@ export interface SearchRequest {
   source?: Source
   intent?: Intent
   memoryBodyIds?: string[]
+  inspect?: boolean
 }
 
 export interface RememberRequest {
@@ -330,24 +308,19 @@ export interface MemorySpaceStats {
 }
 
 export interface MemorySpaceView extends MemorySpace {
-  /** True when Mnemon's persisted active-file selection points to this Store. */
   mnemonDefault: boolean
-  /** False when an external provider is disabled while its Memory Space registration remains preserved. */
   providerEnabled?: boolean
   healthy: boolean
-  /** A fast directory response is visible while provider health resolves independently. */
   statusLoading?: boolean
   error?: string
   stats?: MemorySpaceStats
 }
 
-/** Optional Host-only body-directory input; the Host binds the grant to its initiating View and exact Source. */
 export interface MemorySpaceWriteScopeRequest {
   viewId: string
   grant: MemoryReadGrant
 }
 
-/** Source-owned write authority, distinct from the active namespaces pinned for recall. */
 export interface MemorySpaceWriteScope {
   viewId: string
   sourceInstanceKey: string
@@ -357,14 +330,29 @@ export interface MemorySpaceWriteScope {
 export interface MemorySpaceCatalog {
   items: MemorySpaceView[]
   providers: MemoryProviderDescriptor[]
-  /** Sanitized policy exposed to memory workers; provider connection values are never included. */
   persistenceStrategy?: Omit<ResolvedMemoryPersistenceStrategy, 'providerConnections'>
   total: number
   activeCount: number
   directory: string
   generatedAt: string
-  /** Present only when body-directory receives a supported writeScope request. Older Sources omit it. */
   writeScope?: MemorySpaceWriteScope
+  rediscovery?: { running: boolean; last?: MemorySpaceRediscovery }
+}
+
+export interface MemorySpaceRediscoveryResult {
+  providerId: MemoryProviderId
+  label: string
+  found: number
+  added: Array<{ id: string; name: string }>
+  disconnected: number
+  error?: string
+  timedOut?: boolean
+}
+
+export interface MemorySpaceRediscovery {
+  at: string
+  trigger: 'startup' | 'manual'
+  results: MemorySpaceRediscoveryResult[]
 }
 
 export interface MemoryGraphNode extends Insight {
@@ -389,22 +377,12 @@ export interface MemoryGraphSnapshot {
   edges: MemoryGraphEdge[]
   generatedAt: string
   memoryBodies?: Array<Pick<MemorySpace, 'id' | 'name' | 'active'>>
-  /** Per-space observation state for capability-aware overview rendering. */
   sources?: MemoryReadSource[]
 }
 
 export type MemoryReadMode = 'search' | 'graph' | 'projection' | 'enumerable' | 'query-only' | 'entities' | 'unsupported'
-/** 'loading' is client-only: a page shows its spaces from the directory while the read runs. */
 export type MemoryReadStatus = 'ready' | 'empty' | 'query-required' | 'unsupported' | 'unavailable' | 'loading'
 
-/**
- * One provider-backed Memory Space participating in a read surface.
- *
- * The mode describes what the provider can truthfully expose; status describes
- * the result of this particular read. Keeping those dimensions separate lets
- * the UI distinguish an empty graph from a flat projection, a query-only
- * engine, and an unavailable connection.
- */
 export interface MemoryReadSource {
   memoryBodyId: string
   memoryBodyName: string
@@ -414,9 +392,7 @@ export interface MemoryReadSource {
   status: MemoryReadStatus
   itemCount: number
   edgeCount?: number
-  /** Entity reads: the memories the entity index covers in this space. */
   memoryCount?: number
-  /** Entity reads: false when the Provider could not index every memory of this space. */
   complete?: boolean
   hint?: string
   quality?: RecallQualityStats
@@ -433,6 +409,8 @@ export interface RecallQualityStats {
   droppedInvalidScore: number
   unscored: number
   unscaled: number
+  ranked?: number
+  outOfRange?: number
 }
 
 export interface MemoryListRequest {
@@ -446,7 +424,6 @@ export interface MemoryListView {
   items: MemoryGraphNode[]
   total: number
   generatedAt: string
-  /** Omitted only when talking to a pre-provider-aware Host. */
   sources?: MemoryReadSource[]
 }
 
@@ -487,25 +464,18 @@ export const DEFAULT_EMBEDDING_MODEL = 'nomic-embed-text'
 export const EMBEDDING_PROTOCOL_AUTO = 'auto'
 export const EMBEDDING_PROTOCOL_OLLAMA = 'ollama'
 export const EMBEDDING_PROTOCOL_OPENAI = 'openai'
-/** Default protocol defers to Mnemon's /v1 auto-detection. */
 export const DEFAULT_EMBEDDING_PROTOCOL = EMBEDDING_PROTOCOL_AUTO
-/** Wire protocols accepted by the embedding protocol override; single source for schema, resolver, and UI validation. */
 export const MNEMON_EMBEDDING_PROTOCOLS = [EMBEDDING_PROTOCOL_AUTO, EMBEDDING_PROTOCOL_OLLAMA, EMBEDDING_PROTOCOL_OPENAI] as const
 
-
 export interface RecallQualityConfig {
-  /** Registered deterministic policy id. */
   policy?: string
   lowScoreThreshold?: number
   highScoreThreshold?: number
-  /** Provider candidate expansion before quality filtering, from 1 through 5. */
   candidateMultiplier?: number
-  /** Maximum medium-relevance rows admitted by the strict policy. */
   maxMediumResults?: number
-  /** Maximum unknown-scale or unscored rows admitted by the strict policy. */
+  maxRankedResults?: number
   maxUnknownResults?: number
 }
-
 
 export interface ResolvedRecallQualityConfig {
   policy: string
@@ -513,20 +483,19 @@ export interface ResolvedRecallQualityConfig {
   highScoreThreshold: number
   candidateMultiplier: number
   maxMediumResults: number
+  maxRankedResults: number
   maxUnknownResults: number
 }
-
 
 export type MnemonEmbeddingProtocol = (typeof MNEMON_EMBEDDING_PROTOCOLS)[number]
 
 export interface MnemonEmbeddingConfig {
-  /** When false or omitted, Mnemon keeps its inherited environment and built-in defaults. */
   enabled?: boolean
   endpoint?: string
   model?: string
-  /** Optional Bearer token forwarded as MNEMON_EMBED_API_KEY for OpenAI-compatible endpoints. */
   apiKey?: string
-  /** Explicit wire-protocol override; 'auto' keeps Mnemon's /v1 auto-detection. */
+  apiKeyEnv?: string
+  apiKeyRef?: string
   protocol?: MnemonEmbeddingProtocol
 }
 
@@ -535,22 +504,54 @@ export interface ResolvedMnemonEmbeddingConfig {
   endpoint: string
   model: string
   apiKey: string
+  apiKeyEnv?: string
+  apiKeyRef?: string
   protocol: MnemonEmbeddingProtocol
 }
 
+export interface MnemonEmbeddingSettingsView extends MnemonEmbeddingConfig {
+  apiKeyStorage?: 'none' | 'legacy' | 'environment' | 'credentials'
+  apiKeyConfigured?: boolean
+}
+
+export const EMBEDDING_CREDENTIAL_PREFIX = 'dsh-mnemon/embedding-'
+export const EMBEDDING_CREDENTIAL_REFERENCE = /^dsh-mnemon\/embedding-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u
+export const EMBEDDING_ENVIRONMENT_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/u
+
+export interface MnemonEmbeddingCredential {
+  version: 1
+  endpoint: string
+  apiKey: string
+}
 
 export interface MnemonEmbeddingStatus {
   available: boolean
   model: string
-  /** Protocol Mnemon resolved for the embedding endpoint; omitted when the CLI does not report one. */
   protocol?: string
   totalInsights: number
   embedded: number
   coverage: string
+  spaces?: MnemonEmbeddingSpaceStatus[]
 }
 
+export interface MnemonEmbeddingSpaceStatus {
+  memoryBodyId: string
+  name: string
+  active: boolean
+  totalInsights: number
+  embedded: number
+  coverage: string
+  error?: string
+}
 
-/** Domain status only; workbench/lifecycle status belongs to the default adapter. */
+export interface MnemonEmbeddingFill {
+  memoryBodyId: string
+  filled: number
+  remaining: number
+  model: string
+  stopped?: 'time' | 'refused'
+}
+
 export interface MemorySpacesStatus {
   healthy: boolean
   error?: string
@@ -565,32 +566,23 @@ export interface MemorySpacesStatus {
   timeoutMs: number
   defaultRecallLimit: number
   recallQuality: ResolvedRecallQualityConfig
+  embeddingManaged?: boolean
   memoryBodyDirectory: string
   memoryBodies: MemorySpaceView[]
   providerServices?: MemoryProviderRuntimeStatus[]
   stats?: MemorySpaceStats & { dbPath?: string }
 }
 
-/**
- * The entities of the active spaces. Each count is the number of memories that
- * carry the entity, the same set entity-memories lists.
- */
 export interface EntityView {
   items: Array<{ entity: string; count: number }>
-  /** With a selected entity: the first page of entity-memories, kept for existing callers. */
   insights: Insight[]
   selected?: string
-  /** Omitted only when talking to a pre-provider-aware Host. */
   sources?: MemoryReadSource[]
-  /** Distinct entities across the active spaces; items may be capped below it. Omitted by older Hosts. */
   total?: number
-  /** False when a space's Provider could not index every memory. Omitted by older Hosts. */
   complete?: boolean
 }
 
-/** One page of the memories that carry an entity, by importance and then recency. */
 export interface EntityMemoriesView {
-  /** The entity's most common spelling, or the requested name when no memory carries it. */
   entity: string
   total: number
   offset: number
@@ -599,14 +591,89 @@ export interface EntityMemoriesView {
   sources: MemoryReadSource[]
 }
 
-/** Memories recall relates to an entity that do not carry it themselves. */
 export interface EntityRelatedView {
   entity: string
   items: Insight[]
   sources: MemoryReadSource[]
 }
 
-// Published type spellings retained for independently installed v0.5.x consumers.
+export const MEMORY_SPACES_DIRECTORY = 'data'
+export const MEMORY_SPACE_REGISTRY_FILE = '.dsh-memory-bodies.json'
+export const MEMORY_SPACE_DATABASE_FILE = 'mnemon.db'
+export const MEMORY_SPACE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/
+export const MEMORY_SPACE_NAME_MAX_LENGTH = 100
+export const MEMORY_SPACE_DESCRIPTION_MAX_LENGTH = 1000
+export const MNEMON_ACTIVE_STORE_FILE = 'active'
+export const MEMORY_PROVIDER_REGISTRY_FILE = 'memory-providers.json'
+
+export interface MemorySpaceRegistryEntry {
+  id: string
+  name: string
+  description: string
+  active: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export interface MemorySpaceRegistryFile {
+  version: 1
+  bodies: MemorySpaceRegistryEntry[]
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+export function parseMemorySpaceRegistry(value: unknown): MemorySpaceRegistryFile {
+  const registry = isObject(value) ? value : undefined
+  if (registry?.version !== 1 || !Array.isArray(registry.bodies)) throw new Error('Memory Space registry is invalid')
+  const ids = new Set<string>()
+  const bodies = registry.bodies.map((raw): MemorySpaceRegistryEntry => {
+    const body = isObject(raw) ? raw : undefined
+    if (typeof body?.id !== 'string' || !MEMORY_SPACE_ID_PATTERN.test(body.id) || ids.has(body.id)) throw new Error('Memory Space registry contains an invalid or duplicate id')
+    if (typeof body.name !== 'string' || body.name.trim() === '' || body.name.length > MEMORY_SPACE_NAME_MAX_LENGTH
+      || typeof body.description !== 'string' || body.description.length > MEMORY_SPACE_DESCRIPTION_MAX_LENGTH) throw new Error('Memory Space registry contains invalid metadata')
+    if (typeof body.createdAt !== 'string' || typeof body.updatedAt !== 'string') throw new Error('Memory Space registry contains invalid timestamps')
+    ids.add(body.id)
+    return { id: body.id, name: body.name, description: body.description, active: body.active === true, createdAt: body.createdAt, updatedAt: body.updatedAt }
+  })
+  return { version: 1, bodies }
+}
+
+export interface MemorySpaceRegistrySummary {
+  valid: boolean
+  spaces: number
+  active: number
+}
+
+export function summarizeMemorySpaceRegistry(value: unknown): MemorySpaceRegistrySummary {
+  const registry = isObject(value) ? value : undefined
+  const listed = registry?.bodies
+  const spaces = Array.isArray(listed) ? listed.filter(isObject) : []
+  return {
+    valid: registry?.version === 1 && Array.isArray(listed),
+    spaces: spaces.length,
+    active: spaces.filter(space => space.active === true).length,
+  }
+}
+
+export interface MemoryProviderRegistrySummary {
+  valid: boolean
+  services: number
+  connections: number
+}
+
+export function summarizeMemoryProviderRegistry(value: unknown): MemoryProviderRegistrySummary {
+  const registry = isObject(value) ? value : undefined
+  const services = registry?.services
+  const listed = registry?.bodies
+  return {
+    valid: registry !== undefined,
+    services: isObject(services) ? Object.keys(services).length : 0,
+    connections: Array.isArray(listed) ? listed.length : 0,
+  }
+}
+
 /** @deprecated Use CreateMemorySpaceRequest. The wire shape is unchanged. */
 export type CreateMemoryBodyRequest = CreateMemorySpaceRequest
 /** @deprecated Use UpdateMemorySpaceRequest. The wire shape is unchanged. */
@@ -615,6 +682,7 @@ export type UpdateMemoryBodyRequest = UpdateMemorySpaceRequest
 export type MemoryBody = MemorySpace
 /** @deprecated Use MemorySpaceCatalog. The wire shape is unchanged. */
 export type MemoryBodyCatalog = MemorySpaceCatalog
+export type MemoryBodyDirectory = MemorySpaceCatalog
 /** @deprecated Use MemorySpaceMetadataMaintenanceResult. The wire shape is unchanged. */
 export type MemoryBodyMetadataMaintenanceResult = MemorySpaceMetadataMaintenanceResult
 /** @deprecated Use MemorySpaceMetadataSample. The wire shape is unchanged. */

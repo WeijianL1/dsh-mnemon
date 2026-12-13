@@ -1,15 +1,16 @@
 import { createHash } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { HostAgent, HostContextShape, HostSubagentsService, ToolDefinition, ToolExecution } from "../src/host/dsh.ts"
-import type { RememberRequest, MemoryBodyCatalog as MemorySpaceCatalog, SearchRequest, Insight, MemoryPlacementCandidate, PreparedMemoryPlacement } from 'dsh-mnemon-source-memory-spaces/contracts'
-import type { DocumentMutationResult, DocumentView, DocumentMutation } from 'dsh-mnemon-source-documents/contracts'
-import type { RuntimeMemoryMaintenancePlan, RuntimeMemoryMutation, RuntimeMemoryMutationResult, RuntimeMemorySnapshot } from 'dsh-mnemon-source-runtime/contracts'
-import type { MemoryEvidence, MemoryJsonValue } from 'dsh-mnemon/contracts'
-import type { MemoryTestManagementClient } from 'dsh-mnemon/testing'
-import type { MnemonAgentRuntimeSource, MnemonRuntimeGraph } from '../src/host/runtime.ts'
+import type { HostAgent, HostContextShape, HostSubagentStartRequest, HostSubagentsService, ToolExecution } from '../src/host/dsh.ts'
+import type { Insight, MemoryPlacementCandidate, PreparedMemoryPlacement } from 'dsh-mnemon-source-memory-spaces/contracts'
+import type { DocumentMutationResult, DocumentView } from 'dsh-mnemon-source-documents/contracts'
+import { COMPOSABLE_MEMORY_API_VERSION } from '../src/core/contracts/index.ts'
+import { MemoryRuntime } from '../src/core/runtime.ts'
+import { defineMemorySource } from '../src/sdk/index.ts'
+import { registerTools } from '../src/host/tools.ts'
+import type { MnemonRuntimeGraph } from '../src/host/runtime.ts'
 import { agentScope } from '../src/host/runtime.ts'
 import { AgentMemoryTurn } from '../src/host/agent-memory-turn.ts'
 import { MemoryExecutions } from '../src/host/memory-executions.ts'
@@ -17,391 +18,71 @@ import { SourceSession } from '../src/host/source-session.ts'
 import type { ComposableMemoryTurn } from '../src/core/turns.ts'
 import { sourceFixture } from './fixtures/sources.ts'
 import { compositionFixture } from './fixtures/composition.ts'
-import { assertDshOutputSchema, MnemonSubagentCoordinator } from "../src/host/subagent.ts"
+import { assertDshOutputSchema, DELEGATED_OPERATIONS, DELEGATED_TASK_LINE, delegatedTaskLine, MnemonSubagentCoordinator, spaceWriteGuard, type RuntimeMaintenanceTaskRunner } from '../src/host/subagent.ts'
 import { CONTINUATION_TEXT } from '../src/host/continuation-turn.ts'
-import { DEFAULT_THREE_TIER_VIEW_STRATEGY } from 'dsh-mnemon-strategy-default-three-tier'
-import { registerTools } from "../src/host/tools.ts"
-import { resolveConfig } from "../src/host/config.ts"
+import { assertDshOutputValue } from '../src/host/subagent-output-schema.ts'
+import { WRITE_SCHEMA } from '../src/host/subagent-prompts.ts'
 import { sessionLog } from './fixtures/session-log.ts'
+import {
+  activations, addSecondWritableBody, capabilities, capacityError, cleanupSubagentFixtures,
+  composableChild, createCoordinator, delegatedResultSchema, documentArchiveFixture, DSH_021_CAPABILITIES,
+  emitSuccessfulToolResult, maintenancePlan, managedSession, observedSubagents, parent, pinnedTurn,
+  releases, resultArguments, runtimeSource, service, subagents, temporaryDirectories, toolRegistry,
+  type RuntimeOperations,
+} from './fixtures/subagent-coordinator.ts'
 
-const capabilities = { outputSchema: true, depthLimit: true, toolFilter: true, persona: true }
-const temporaryDirectories: string[] = []
+afterEach(cleanupSubagentFixtures)
 
-const releases: Array<() => Promise<void>> = []
-afterEach(async () => {
-  for (const release of releases.splice(0)) await release()
-  for (const directory of temporaryDirectories.splice(0)) rmSync(directory, { recursive: true, force: true })
+it('accepts a write result with omitted IDs and validates IDs when supplied', () => {
+  const skipped = { summary: 'Nothing to keep.', action: 'skipped' }
+  expect(() => assertDshOutputValue(WRITE_SCHEMA, skipped)).not.toThrow()
+  expect(() => assertDshOutputValue(WRITE_SCHEMA, { ...skipped, memoryBodyIds: [] })).not.toThrow()
+  expect(() => assertDshOutputValue(WRITE_SCHEMA, { ...skipped, memoryBodyIds: 'space' })).toThrow('result.memoryBodyIds must be an array')
+  expect(() => assertDshOutputValue(WRITE_SCHEMA, { ...skipped, memoryBodyIds: [1] })).toThrow('result.memoryBodyIds[0] must be a string')
+  expect(() => assertDshOutputValue(WRITE_SCHEMA, { ...skipped, documentIds: null })).toThrow('result.documentIds must be an array')
+})
+it('discovers effective provider configuration without enumeration and rechecks live registration', async () => {
+  const names = ['preloaded-local']
+  const host = subagents({ answer: 'Found.', citations: [] }, 'completed', names)
+  delete host.value.list
+  const effectiveConfig = { providerName: 'preloaded-local' }
+  const resultTools = Object.assign(toolRegistry().value, {
+    registry: { values: () => [{ fibers: [{ get effectiveConfig() { return effectiveConfig } }] }] },
+  })
+  let coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(), resultTools)
+  const ask = () => coordinator.answer(parent(), 'Question', [], new AbortController().signal)
+  try {
+    await expect(ask()).resolves.toMatchObject({ delegation: { provider: 'preloaded-local' } })
+    coordinator.dispose()
+    coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(), resultTools)
+    await expect(ask()).resolves.toMatchObject({ delegation: { provider: 'preloaded-local' } })
+    effectiveConfig.providerName = 'renamed-local'
+    names.splice(0, names.length, 'renamed-local')
+    await expect(ask()).resolves.toMatchObject({ delegation: { provider: 'renamed-local' } })
+    names.length = 0
+    await expect(ask()).rejects.toThrow('requires a non-inheriting DSH subagent provider')
+    expect(host.start).toHaveBeenCalledTimes(3)
+  } finally { coordinator.dispose() }
 })
 
-function parent(origin?: 'subagent'): HostAgent {
-  return {
-    id: origin === undefined ? 'root' : 'child',
-    status: 'idle',
-    session: { header: { ...(origin === undefined ? {} : { origin }) }, ...sessionLog() },
-  } as unknown as HostAgent
-}
-
-function service(): SpaceData {
-  const project = {
-    id: 'project',
-    name: '项目记忆空间',
-    description: '项目决策',
-    active: true,
-    providerEnabled: true,
-    dbPath: '/tmp/project.db',
-    createdAt: 'now',
-    updatedAt: 'now',
-    healthy: true,
-    provider: {
-      id: 'mnemon-native',
-      label: 'Mnemon Native',
-      capabilities: { search: true, remember: true, forget: true, writeMode: 'exact' },
-    },
-  }
-  const catalog = {
-    items: [project],
-    providers: [],
-    total: 1,
-    activeCount: 1,
-    directory: '/tmp',
-    generatedAt: 'now',
-  }
-  return {
-    config: { writeEnabled: true },
-    bodyDirectory: vi.fn(() => catalog),
-    bodies: vi.fn(async () => catalog),
-    search: vi.fn(async request => ({ query: request.query, mode: 'smart', results: [{ id: 'm1', content: 'SQLite', memoryBodyId: 'project', memoryBodyName: '项目记忆空间' }] })),
-    metadataSample: vi.fn(async (memoryBodyId: string) => ({
-      memoryBodyId,
-      name: memoryBodyId === 'release' ? 'Release' : 'Product',
-      description: memoryBodyId === 'release' ? 'Release gates and rollback notes.' : 'Product scope and decisions.',
-      providerId: 'mnemon-native',
-      providerLabel: 'mnemon',
-      method: 'native-basic',
-      evidence: [{ content: memoryBodyId === 'release' ? 'Use staged rollout and a rollback gate.' : 'The product keeps durable architecture decisions.', category: 'decision', entities: ['DSH'] }],
-    })),
-    related: vi.fn(async () => []),
-    status: vi.fn(async () => ({ healthy: true })),
-    remember: vi.fn(async request => ({
-      action: 'added',
-      id: `stored-${createHash('sha256').update(request.content).digest('hex').slice(0, 8)}`,
-      memoryBodyId: request.memoryBodyId,
-      memoryBodyName: '项目记忆空间',
-    })),
-    rememberMany: vi.fn(async (requests: readonly RememberRequest[]) => requests.map(request => ({
-      action: 'added',
-      id: `stored-${createHash('sha256').update(request.content).digest('hex').slice(0, 8)}`,
-      memoryBodyId: request.memoryBodyId,
-      memoryBodyName: '项目记忆空间',
-    }))),
-    link: vi.fn(async () => ({ action: 'linked' })),
-    forget: vi.fn(async () => ({ action: 'forgotten' })),
-    createBody: vi.fn(async () => ({ id: 'new-body' })),
-    updateBody: vi.fn(() => ({ id: 'project' })),
-    mergeBodies: vi.fn(async () => ({ imported: 1 })),
-  } as unknown as SpaceData
-}
-
-function addSecondWritableBody(memoryService: SpaceData): void {
-  const catalog = memoryService.bodyDirectory()
-  const source = catalog.items[0]!
-  vi.mocked(memoryService.bodyDirectory).mockReturnValue({
-    ...catalog,
-    items: [source, {
-      ...source,
-      id: 'release',
-      name: '发布记忆空间',
-      description: '发布门禁、回滚和金丝雀策略',
-      dbPath: '/tmp/release.db',
-    }],
-    total: 2,
-    activeCount: 2,
-  })
-}
-
-function subagents(structured: unknown, stopReason = 'completed', providers = ['spawn'], localAgent?: HostAgent, diagnostic?: string) {
-  const dispose = vi.fn(async () => {})
-  const start = vi.fn(async (_provider?: string, _request?: Parameters<HostSubagentsService['start']>[1]) => ({
-    id: 'child-run-1',
-    result: Promise.resolve({ output: [], structured, stopReason, ...(diagnostic === undefined ? {} : { diagnostic }) }),
-    dispose,
-    ...(localAgent === undefined ? {} : { localAgent }),
-  }))
-  const value = {
-    list: vi.fn(() => providers),
-    getProvider: vi.fn((name: string) => providers.includes(name) ? { capabilities, inheritsParentContext: name === 'fork' } : undefined),
-    start,
-  } as unknown as HostSubagentsService
-  return { value, start, dispose }
-}
-
-function resultArguments(request: { persona?: string }, result: unknown) {
-  const requestId = request.persona?.match(/requestId `([^`]+)`/u)?.[1]
-  if (requestId === undefined) throw new Error('Missing delegated result capability')
-  return { requestId, result }
-}
-
-function delegatedResultSchema(request: { persona?: string }): { properties: Record<string, { enum?: unknown[] }> } {
-  const schema = request.persona?.split('matching this JSON schema:\n')[1]?.split('\n')[0]
-  if (schema === undefined) throw new Error('Missing delegated result schema')
-  return JSON.parse(schema)
-}
-
-function toolRegistry() {
-  const definitions: ToolDefinition[] = []
-  const disposers: Array<ReturnType<typeof vi.fn>> = []
-  const listeners = new Map<string, Set<(...args: unknown[]) => unknown>>()
-  const register = vi.fn((definition: ToolDefinition) => {
-    definitions.push(definition)
-    const dispose = vi.fn()
-    disposers.push(dispose)
-    return dispose
-  })
-  const on = vi.fn((name: string, listener: (...args: unknown[]) => unknown) => {
-    const registered = listeners.get(name) ?? new Set()
-    registered.add(listener)
-    listeners.set(name, registered)
-    const dispose = vi.fn(() => { registered.delete(listener) })
-    disposers.push(dispose)
-    return dispose
-  })
-  const emit = (name: string, ...args: unknown[]) => {
-    for (const listener of listeners.get(name) ?? []) listener(...args)
-  }
-  const owners = new Map<string, HostAgent>()
-  const agents = { isOwnedBy: (id: string, owner: HostAgent) => owners.get(id) === owner }
-  const publish = (child: HostAgent, owner: HostAgent) => { owners.set(child.id, owner); emit('agent/created', { agent: child }) }
-  const withReviewPublication = (host: HostSubagentsService): HostSubagentsService => ({ ...host,
-    async start(provider, request) {
-      const run = await host.start(provider, request)
-      if (request.label !== 'Mnemon idle checkpoint review') return run
-      const child = { ...parent('subagent'), id: run.id, ctx: { tools: { guard: () => () => {} } } } as unknown as HostAgent
-      owners.set(child.id, request.parent)
-      emit('agent/created', { agent: child })
-      return { ...run, localAgent: child }
-    },
-  })
-  return { value: { tools: { register }, on, agents }, register, on, emit, publish, definitions, disposers, withReviewPublication }
-}
-
-interface SpaceData {
-  config: ReturnType<typeof resolveConfig>
-  bodyDirectory(): MemorySpaceCatalog
-  bodies(): Promise<MemorySpaceCatalog>
-  search(request: SearchRequest, signal?: AbortSignal): Promise<{ query: string; mode: string; results: Insight[] }>
-  metadataSample(id: string, signal?: AbortSignal): Promise<unknown>
-  related(id: string, depth?: number, edge?: string, signal?: AbortSignal, memoryBodyId?: string): Promise<Insight[]>
-  status(): Promise<unknown>
-  remember(request: RememberRequest, signal?: AbortSignal): Promise<unknown>
-  rememberMany(requests: readonly RememberRequest[], signal?: AbortSignal): Promise<unknown[]>
-  link(): Promise<unknown>
-  forget(id?: string, signal?: AbortSignal, memoryBodyId?: string): Promise<unknown>
-  createBody(): Promise<unknown>
-  updateBody(): unknown
-  mergeBodies(): Promise<unknown>
-}
-interface RuntimeOperations {
-  mutate(request: RuntimeMemoryMutation): Promise<RuntimeMemoryMutationResult>
-  planMaintenance(request: RuntimeMemoryMutation): Promise<RuntimeMemoryMaintenancePlan>
-  compactAndMutate(revision: string, request: RuntimeMemoryMutation, compacted: unknown, maxBytes?: number, lineage?: unknown): Promise<RuntimeMemoryMutationResult>
-}
-function capacityError(target: string, used: number, projected: number, limit: number) {
-  return Object.assign(new Error('Runtime capacity exceeded'), { code: 'runtime-capacity', target, used, projected, limit })
-}
-function pinnedTurn(turnId: string, viewId: string, memoryBodyIds: string[] = ['project']): ComposableMemoryTurn {
-  return { turnId, view: { id: viewId, readGrants: [{
-    id: 'space-grant', sourceInstanceKey: 'source:mnemon-source-memory-spaces', schema: 'dsh-mnemon.memory-spaces/v1', value: { memoryBodyIds },
-  }] } } as unknown as ComposableMemoryTurn
-}
-function managedSession(client: MemoryTestManagementClient) {
-  return {
-    forGeneration() { return this },
-    read: vi.fn(async <T,>(operation: string, input: unknown = null): Promise<T> => (await client.read(operation, input as MemoryJsonValue)).value as T),
-    mutate: vi.fn(async <T,>(operation: string, input: unknown): Promise<T> => (await client.mutate(operation, input as MemoryJsonValue, { confirmed: true })).value as T),
-    mutateResult: vi.fn(async (operation: string, input: unknown) => client.mutate(operation, input as MemoryJsonValue, { confirmed: true })),
-  } as unknown as SourceSession
-}
-
-/** JSON Source test ports. Domain responses are explicit test data only. */
-function runtimeSource(
-  runtime?: RuntimeOperations | MnemonAgentRuntimeSource | SourceSession,
-  spaces: SpaceData = service(),
-  documents?: SourceSession,
-  turnPort?: { activeTurn: (agentId: string) => ComposableMemoryTurn | undefined },
-): MnemonAgentRuntimeSource & { forAgent: ReturnType<typeof vi.fn<(agent: HostAgent) => MnemonRuntimeGraph>> } {
-  if (runtime && 'forAgent' in runtime) return runtime as ReturnType<typeof runtimeSource>
-  const config = resolveConfig(spaces.config)
-  let workflow: ComposableMemoryTurn | undefined
-  const turns = turnPort ?? {
-    activeTurn: vi.fn(() => workflow),
-    turn: vi.fn(() => workflow),
-    beginTurn: vi.fn(async (id: string) => { workflow = pinnedTurn(id, id); return workflow }),
-    endTurn: vi.fn(() => { workflow = undefined }),
-  }
-  const policies = new WeakMap<ComposableMemoryTurn, ReturnType<NonNullable<typeof DEFAULT_THREE_TIER_VIEW_STRATEGY.createTurn>>>()
-  const policyFor = (turn: ComposableMemoryTurn) => {
-    let policy = policies.get(turn)
-    if (!policy) { policy = DEFAULT_THREE_TIER_VIEW_STRATEGY.createTurn!(turn.view); policies.set(turn, policy) }
-    return policy
-  }
-  const spaceSession = {
-    forGeneration() { return this },
-    forInstance() { return this },
-    identity: async () => ({ sourceInstanceKey: 'source:mnemon-source-memory-spaces' }),
-    forTurn: (turn: ComposableMemoryTurn) => ({ ...spaceSession, route: (operation: string, input: MemoryJsonValue, signal: AbortSignal) => {
-      const route = { id: 'space/' + operation, sourceInstanceKey: 'source:mnemon-source-memory-spaces', sourceRouteId: operation, readGrantId: 'space-grant', maxCalls: 4 }
-      return policyFor(turn).query({ route: route as never, input, signal }, async input => {
-        const value = await spaceSession.route(operation, input as Record<string, unknown>, signal)
-        return { id: 'read-' + Math.random(), viewId: turn.view.id, routeId: route.id, sourceInstanceKey: route.sourceInstanceKey,
-          observedAt: new Date().toISOString(), truncated: false, ...value } as MemoryEvidence
-      })
-    } }),
-    async read(operation: string, input: Record<string, unknown> | null = null, signal?: AbortSignal) {
-      const value = input ?? {}
-      if (operation === 'body-directory') return spaces.bodyDirectory()
-      if (operation === 'search') return spaces.search(value as unknown as SearchRequest, signal)
-      if (operation === 'related') return spaces.related(String(value.id), Number(value.depth), value.edge as string | undefined, signal, value.memoryBodyId as string | undefined)
-      if (operation === 'metadata-sample') return spaces.metadataSample(String(value.memoryBodyId), signal)
-      if (operation === 'finalize-placement') return value.selection === undefined ? null : { ...(value.selection as object), decidedBy: 'llm', runId: value.runId, provider: value.provider }
-      throw new Error('Unexpected Source read: ' + operation)
-    },
-    async mutate(operation: string, input: Record<string, unknown>, signal?: AbortSignal) {
-      if (operation === 'forget') return spaces.forget(String(input.id), signal, String(input.memoryBodyId))
-      if (operation === 'remember-many') return spaces.rememberMany(input.requests as RememberRequest[], signal)
-      if (operation === 'remember') return spaces.remember(input as unknown as RememberRequest, signal)
-      throw new Error('Unexpected Source mutation: ' + operation)
-    },
-    async route(operation: string, input: Record<string, unknown>, signal?: AbortSignal) {
-      const results = operation === 'recall'
-        ? (await spaces.search(input as unknown as SearchRequest, signal)).results
-        : await spaces.related(String(input.id), Number(input.depth), input.edge as string | undefined, signal, input.memoryBodyId as string | undefined)
-      return { items: results.map(({ id, content, ...metadata }) => ({ id, text: content, provenance: metadata })) }
-    },
-  }
-  const operations = runtime as RuntimeOperations | undefined
-  const runtimeSession = runtime && 'read' in runtime ? runtime : {
-    forGeneration() { return this },
-    read: (operation: string, input: RuntimeMemoryMutation) => {
-      if (operation === 'maintenance-plan') return operations!.planMaintenance(input)
-      throw new Error('Unexpected Runtime read: ' + operation)
-    },
-    mutate: (operation: string, input: RuntimeMemoryMutation & { revision: string; mutation: RuntimeMemoryMutation; compacted: unknown; maxBytes?: number; lineage?: unknown }) =>
-      operation === 'mutate' ? operations!.mutate(input) : operations!.compactAndMutate(input.revision, input.mutation, input.compacted, input.maxBytes, input.lineage),
-    action: async (_operation: string, input: RuntimeMemoryMutation) => ({ details: await operations!.mutate(input) }),
-  }
-  if (!('mutateResult' in runtimeSession)) Object.assign(runtimeSession, {
-    mutateResult: async (...args: Parameters<SourceSession['mutate']>) => ({ revision: 'committed-revision', value: await (runtimeSession as unknown as SourceSession).mutate(...args) }),
-  })
-  const documentSession = documents ?? { forTurn: (turn: ComposableMemoryTurn) => ({ route: (operation: string, input: MemoryJsonValue, signal: AbortSignal) => {
-    if (!turn.view.readGrants.some(grant => grant.id === 'doc-grant')) turn.view.readGrants.push({ id: 'doc-grant', sourceInstanceKey: 'docs', schema: 'dsh-mnemon.documents/v1' } as never)
-    return policyFor(turn).query({ route: { id: 'docs/search', sourceInstanceKey: 'docs', sourceRouteId: operation, readGrantId: 'doc-grant' } as never, input, signal }, async () => ({ id: 'docs', viewId: turn.view.id, routeId: 'docs/search', sourceInstanceKey: 'docs', observedAt: 'now', items: [], truncated: false }))
-  } }) }
-  // The serving generation composes with the configured Strategy.
-  const generation = { strategy: { definition: { manifest: { typeId: config.memoryTopology.strategyId } } } }
-  const graph = { config, memoryComposition: { acquire: () => ({ generation, release: () => {} }) }, composableTurns: turns, source: (type: string) => type === 'runtime' ? runtimeSession : type === 'documents' ? documentSession : spaceSession } as unknown as MnemonRuntimeGraph
-  const source = { config, forAgent: vi.fn((_agent: HostAgent) => graph), bindAgentRuntime: vi.fn(() => () => {}) }
-  return { ...source, executions: new MemoryExecutions(source) }
-}
-function createCoordinator(host: HostSubagentsService, runtime?: RuntimeOperations | MnemonAgentRuntimeSource | SourceSession) {
-  const registry = toolRegistry()
-  return new MnemonSubagentCoordinator(registry.withReviewPublication(host), runtimeSource(runtime), registry.value)
-}
-
-function maintenancePlan(
-  target: 'memory' | 'user' = 'memory',
-  entries = [
-    { content: 'Project uses pnpm.', importance: 'normal' as const },
-    { content: 'Release checks require a canary.', importance: 'critical' as const },
-  ],
-): RuntimeMemoryMaintenancePlan {
-  return {
-    revision: `${target}-reviewed-revision`,
-    action: 'add',
-    target,
-    entries: entries.map(entry => ({
-      ...entry,
-      target,
-      created_at: '2026-08-23T00:00:00.000Z',
-      updated_at: '2026-08-23T00:00:00.000Z',
-    })),
-    pending: { content: target === 'memory' ? 'New durable fact.' : 'User prefers direct answers.', importance: 'normal' },
-    used: target === 'memory' ? 10_200 : 4_090,
-    projected: target === 'memory' ? 10_300 : 4_180,
-    limit: target === 'memory' ? 10_240 : 4_096,
-    requiresMaintenance: true,
-  }
-}
-
-function runtimeArchiveFixture() {
-  const plan = maintenancePlan()
-  const runtime = {
-    mutate: vi.fn().mockRejectedValue(capacityError('memory', plan.used, plan.projected, plan.limit)),
-    planMaintenance: vi.fn(async () => plan),
-    compactAndMutate: vi.fn(async () => ({ success: true, target: 'memory', added: plan.pending!.content, usage: { used: 30, limit: plan.limit } })),
-  } as unknown as RuntimeOperations
-  const spaces = service()
-  const host = subagents({ action: 'planned', summary: 'Route both sources.', routes: [{ sourceIndexes: [1, 2], memoryBodyId: 'project' }] })
-  const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(runtime, spaces), toolRegistry().value)
-  return { plan, runtime, spaces, host, archive: (signal = new AbortController().signal) => coordinator.runtime(parent(), { action: 'add', target: 'memory', content: plan.pending!.content }, signal) }
-}
-
-function observedSubagents(
-  resultTools: ReturnType<typeof toolRegistry>,
-  publish: (child: HostAgent) => void,
-  stopReason = 'completed',
-  structured?: object,
-) {
-  const dispose = vi.fn(async () => {})
-  const child = parent('subagent')
-  child.id = 'child-run-1'
-  const start = vi.fn(async () => {
-    publish(child)
-    return { id: child.id, result: Promise.resolve({ output: [], stopReason, ...(structured === undefined ? {} : { structured }) }), dispose, localAgent: child }
-  })
-  const value = {
-    list: vi.fn(() => ['spawn']),
-    getProvider: vi.fn(() => ({ capabilities })),
-    start,
-  } as unknown as HostSubagentsService
-  return { value, start, dispose, child }
-}
-
-function emitSuccessfulToolResult(
-  resultTools: ReturnType<typeof toolRegistry>,
-  child: HostAgent,
-  name: string,
-  argumentsValue: unknown,
-  value: unknown,
-  parentToken?: symbol,
-) {
-  const execution = {
-    name,
-    arguments: argumentsValue,
-    token: Symbol(name),
-    ...(parentToken === undefined ? {} : { parent: parentToken }),
-    agent: child,
-    signal: new AbortController().signal,
-  }
-  resultTools.emit('tools/result', execution, { isError: false, value })
-  return execution
-}
-
-async function documentArchiveFixture(proposal: unknown = { action: 'planned', summary: 'Preserve the release gates.', memoryBodyId: 'project' }) {
-  const workspace = mkdtempSync(join(tmpdir(), 'dsh-mnemon-document-archive-'))
-  temporaryDirectories.push(workspace)
-  const documents = await sourceFixture({ dataDir: join(workspace, '.mnemon'), workspace })
-  releases.push(documents.dispose)
-  const controller = managedSession(documents.documents)
-  const created = await controller.mutate<DocumentMutationResult>('mutate', { action: 'create', title: 'Release design', content: 'Canary before production. Keep the exact original.' })
-  const spaces = service()
-  vi.mocked(spaces.search).mockResolvedValue({ query: '', mode: 'keyword', results: [] })
-  const host = subagents(proposal)
-  const agent = { ...parent(), session: { header: { cwd: workspace }, ...sessionLog() } } as HostAgent
-  const runtime = runtimeSource(undefined, spaces, controller)
-  const coordinator = new MnemonSubagentCoordinator(host.value, runtime, toolRegistry().value)
-  return { controller, document: created.document, spaces, host, agent, runtime, coordinator,
-    archive: (signal = new AbortController().signal) => coordinator.archiveDocument(agent, created.document.id, signal) }
-}
+it.each(['opaque', 'inheriting', 'unisolated', 'missing', 'spawn-first', 'legacy-order'] as const)('validates explicit provider candidates and preserves selection policy: %s', async scenario => {
+  const names = scenario === 'missing' ? [] : scenario === 'spawn-first' ? ['opaque', 'spawn'] : scenario === 'legacy-order' ? ['first', 'opaque'] : ['opaque']
+  const host = subagents({ answer: 'Found.', citations: [] }, 'completed', names)
+  if (scenario !== 'legacy-order') delete host.value.list
+  if (scenario === 'inheriting' || scenario === 'unisolated') vi.mocked(host.value.getProvider).mockImplementation(name => name === 'opaque' ? {
+    capabilities: { ...capabilities, depthLimit: scenario !== 'unisolated' }, inheritsParentContext: scenario === 'inheriting',
+  } : undefined)
+  const source = runtimeSource()
+  Object.assign(source.forAgent(parent()).config, { subagentProviderNames: ['opaque'] })
+  const coordinator = new MnemonSubagentCoordinator(host.value, source, toolRegistry().value)
+  try {
+    const answer = coordinator.answer(parent(), 'Question', [], new AbortController().signal)
+    if (['inheriting', 'unisolated', 'missing'].includes(scenario)) {
+      await expect(answer).rejects.toThrow('requires a non-inheriting DSH subagent provider')
+      expect(host.start).not.toHaveBeenCalled()
+    } else await expect(answer).resolves.toMatchObject({ delegation: { provider: scenario === 'spawn-first' ? 'spawn' : scenario === 'legacy-order' ? 'first' : 'opaque' } })
+  } finally { coordinator.dispose() }
+})
 
 describe('Mnemon memory subagent coordinator', () => {
   it('archives a document with Host lineage without model-counted recall receipts (issue 222)', async () => {
@@ -594,14 +275,27 @@ describe('Mnemon memory subagent coordinator', () => {
     expect((await f.controller.read<DocumentView>('document', { id: f.document.id })).status).toBe('active')
   })
 
-  it.each(['inactive', 'disabled', 'async', 'no-forget'])('rejects an unsafe archive destination before model work: %s', async state => {
+  it('takes a skipped document index receipt that names the exact stored index as its evidence', async () => {
+    const f = await documentArchiveFixture()
+    // As Mnemon Native answers when the space already holds this exact index text.
+    vi.mocked(f.spaces.rememberMany).mockImplementationOnce(async requests => [{ action: 'skipped', id: 'index-1', content: requests[0]!.content, memoryBodyId: 'project' }])
+    const result = await f.archive()
+    const request = vi.mocked(f.spaces.rememberMany).mock.calls[0]![0][0]!
+    expect(result.lineage![0]!.destination).toEqual({ layerId: 'memory-spaces', reference: 'memory-space:project/item:index-1', digest: createHash('sha256').update(request.content).digest('hex') })
+    // Only the lookup for an earlier index ran; nothing was searched again or removed.
+    expect(f.spaces.search).toHaveBeenCalledOnce()
+    expect(f.spaces.forget).not.toHaveBeenCalled()
+  })
+
+  it.each(['inactive', 'disabled', 'async', 'no-forget'])('never indexes into an unsafe destination; archives locally before model work instead (issue 336): %s', async state => {
     const f = await documentArchiveFixture()
     const body = f.spaces.bodyDirectory().items[0]!
     if (state === 'inactive') body.active = false
     if (state === 'disabled') body.providerEnabled = false
     if (state === 'async') body.provider.capabilities.writeMode = 'async-extracting'
     if (state === 'no-forget') body.provider.capabilities.forget = false
-    await expect(f.archive()).rejects.toThrow(/archive.*Memory Space/)
+    await expect(f.archive()).resolves.toMatchObject({ action: 'archived', maintenance: { provider: 'host', memoryBodyIds: [], summary: expect.stringContaining('without a Mnemon index') } })
+    expect((await f.controller.read<DocumentView>('document', { id: f.document.id })).status).toBe('archived')
     expect(f.host.start).not.toHaveBeenCalled()
     expect(f.spaces.rememberMany).not.toHaveBeenCalled()
   })
@@ -646,7 +340,8 @@ describe('Mnemon memory subagent coordinator', () => {
     const host = subagents({ summary: 'No write needed.', action: 'skipped', memoryBodyIds: [] })
     host.dispose.mockImplementation(() => childCleanup.promise)
     const tools = toolRegistry()
-    tools.on.mockImplementationOnce(() => vi.fn(() => toolCleanup.promise))
+    const observe = tools.on.getMockImplementation()!
+    tools.on.mockImplementation((name, ...args) => name === 'tools/result' ? vi.fn(() => toolCleanup.promise) : observe(name, ...args))
     const coordinator = new MnemonSubagentCoordinator(host.value, f.live, tools.value)
     const background = coordinator.remember(root, { content: 'first' }, new AbortController().signal)
     await vi.waitFor(() => expect(host.dispose).toHaveBeenCalledOnce())
@@ -803,7 +498,8 @@ describe('Mnemon memory subagent coordinator', () => {
       ],
       hint: expect.stringContaining('Recall refinement is complete'),
     })
-    expect(exhausted).toMatchObject({ results: refinement.results, hint: expect.stringContaining('budget is exhausted') })
+    // Past the budget a new query runs nothing; the refinement's evidence never reads as its answer (#389).
+    expect(exhausted).toMatchObject({ query: 'tenant recovery', results: [], notRun: true, budgetExhausted: true, hint: expect.stringContaining('budget is exhausted') })
     expect(nextTurn.results.map(result => result.id)).toEqual(['duplicate-first', 'rollback-1', 'medium-refinement', 'unknown-refinement'])
     expect(memoryService.search).toHaveBeenCalledTimes(3)
     expect(coordinator.snapshot()).toMatchObject({ recalls: 3, failures: 0 })
@@ -1086,8 +782,8 @@ describe('Mnemon memory subagent coordinator', () => {
 
     expect(coordinator.scopeRecallRequest(child, { query: 'database choice' })).toEqual({ query: 'database choice', memoryBodyIds: ['project'] })
     expect(() => coordinator.scopeRecallRequest(child, { query: 'database choice', memoryBodyIds: ['outside'] })).toThrow('outside pinned Source')
-    expect(coordinator.scopeRelatedMemoryBody(child)).toBe('project')
-    expect(() => coordinator.scopeRelatedMemoryBody(child, 'outside')).toThrow('outside pinned Source')
+    expect(coordinator.scopeRelatedMemorySpace(child)).toBe('project')
+    expect(() => coordinator.scopeRelatedMemorySpace(child, 'outside')).toThrow('outside pinned Source')
     await expect(coordinator.recall(child, { query: 'database choice' }, new AbortController().signal)).resolves.not.toHaveProperty('selectedMemoryBodyIds')
     expect(composableTurns.activeTurn).toHaveBeenCalledWith('child')
     expect(host.start).not.toHaveBeenCalled()
@@ -1148,10 +844,10 @@ describe('Mnemon memory subagent coordinator', () => {
 
   it('isolates concurrent result capabilities and rejects stale or foreign submissions', async () => {
     const resultTools = toolRegistry()
-    const starts: Array<{ request: Parameters<HostSubagentsService['start']>[1]; child: HostAgent; done: ReturnType<typeof Promise.withResolvers<{ output: []; stopReason: string }>> }> = []
+    const starts: Array<{ request: HostSubagentStartRequest; child: HostAgent; done: ReturnType<typeof Promise.withResolvers<{ output: []; stopReason: string }>> }> = []
     const host = {
       list: () => ['spawn'], getProvider: () => ({ capabilities }),
-      start: vi.fn(async (_provider: string, request: Parameters<HostSubagentsService['start']>[1]) => {
+      start: vi.fn(async (_provider: string, request: HostSubagentStartRequest) => {
         const child = { ...parent('subagent'), id: 'child-' + starts.length }
         const done = Promise.withResolvers<{ output: []; stopReason: string }>()
         starts.push({ request, child, done })
@@ -1197,18 +893,18 @@ describe('Mnemon memory subagent coordinator', () => {
     }
   })
 
-  it.each(['tool', 'outer'])('accepts only an authoritative successful result after a rejected %s execution', async failure => {
+  it.each(['tool', 'outer', 'outer-context'])('accepts only an authoritative successful result after a rejected %s execution', async failure => {
     const resultTools = toolRegistry()
     const child = { ...parent('subagent'), id: 'result-owner' }
     const host = {
       list: () => ['spawn'], getProvider: () => ({ capabilities }),
-      start: vi.fn(async (_provider: string, request: Parameters<HostSubagentsService['start']>[1]) => {
+      start: vi.fn(async (_provider: string, request: HostSubagentStartRequest) => {
         const definition = resultTools.definitions[0]!
         const outer = Symbol('outer')
-        const execution = { name: definition.name, agent: child, signal: new AbortController().signal, concludeTurn: vi.fn(), token: Symbol('first'), ...(failure === 'outer' ? { parent: outer } : {}) }
+        const execution = { name: definition.name, agent: child, signal: new AbortController().signal, concludeTurn: vi.fn(), token: Symbol('first'), ...(failure === 'tool' ? {} : { parent: failure === 'outer' ? outer : { token: outer } }) }
         await definition.execute(resultArguments(request, { summary: 'Must not commit.', action: 'skipped', memoryBodyIds: [] }) as never, execution)
         resultTools.emit('tools/result', execution, { isError: failure === 'tool' })
-        if (failure === 'outer') resultTools.emit('tools/result', { name: 'run_code', agent: child, signal: execution.signal, token: outer }, { isError: true })
+        if (failure !== 'tool') resultTools.emit('tools/result', { name: 'run_code', agent: child, signal: execution.signal, token: outer }, { isError: true })
         const retry = { name: definition.name, agent: child, signal: execution.signal, concludeTurn: vi.fn(), token: Symbol('retry') }
         await definition.execute(resultArguments(request, { summary: 'Authoritative retry.', action: 'skipped', memoryBodyIds: [] }) as never, retry)
         resultTools.emit('tools/result', retry, { isError: false })
@@ -1275,7 +971,7 @@ describe('Mnemon memory subagent coordinator', () => {
     await rejected
     expect(host.start).not.toHaveBeenCalled()
     expect(release).toHaveBeenCalledOnce()
-    expect(resultTools.on).not.toHaveBeenCalled()
+    expect(resultTools.on).not.toHaveBeenCalledWith('tools/result', expect.any(Function))
   })
 
   it('revokes every outstanding capability when the coordinator is disposed', async () => {
@@ -1344,6 +1040,8 @@ describe('Mnemon memory subagent coordinator', () => {
       }) as never, { ...execution, token: Symbol('duplicate') })).rejects.toThrow('already recorded')
       resultTools.emit('tools/result', execution, { isError: false })
       resultTools.emit('tools/result', { name: 'run_code', token: outerToken, signal: execution.signal, agent: child }, { isError: false })
+      // Where the memory went comes from the Source receipt (#387).
+      emitSuccessfulToolResult(resultTools, child, 'mnemon_remember', { content: 'Use SQLite.', memoryBodyId: 'project' }, { action: 'added', memoryBodyId: 'project' })
       return { id: child.id, result: Promise.resolve({ output: [], stopReason: 'completed' }), dispose }
     })
     const host = {
@@ -1353,9 +1051,10 @@ describe('Mnemon memory subagent coordinator', () => {
     } as unknown as HostSubagentsService
     const coordinator = new MnemonSubagentCoordinator(host, runtimeSource(), resultTools.value)
 
+    // The Source receipt's action is what happened.
     await expect(coordinator.remember(parent(), { content: 'Use SQLite.' }, new AbortController().signal)).resolves.toMatchObject({
       delegated: true,
-      action: 'stored',
+      action: 'added',
       memoryBodyIds: ['project'],
     })
     expect(concludeTurn).toHaveBeenCalledOnce()
@@ -1411,7 +1110,7 @@ describe('Mnemon memory subagent coordinator', () => {
 
   it('recovers a committed write receipt without retrying the mutation', async () => {
     const resultTools = toolRegistry()
-    const host = observedSubagents(resultTools, child => {
+    const host = observedSubagents(child => {
       emitSuccessfulToolResult(resultTools, child, 'mnemon_remember', { content: 'Use SQLite.', memoryBodyId: 'project' }, {
         action: 'added',
         message: 'Stored durable project memory.',
@@ -1431,9 +1130,50 @@ describe('Mnemon memory subagent coordinator', () => {
     expect(coordinator.snapshot()).toMatchObject({ writes: 1, failures: 0 })
   })
 
+  it.each([false, true])('says whether a write saved its memory without a vector (embedded: %s, #388)', async embedded => {
+    const resultTools = toolRegistry()
+    const host = observedSubagents(child => {
+      emitSuccessfulToolResult(resultTools, child, 'mnemon_remember', { content: 'Grafana runs on port 3300.', memoryBodyId: 'project' }, {
+        action: 'added', id: 'memory-1', embedded, message: 'Stored durable project memory.', memoryBodyId: 'project', memoryBodyName: 'Project',
+      })
+    })
+    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(), resultTools.value)
+    const result = await coordinator.remember(parent(), { content: 'Grafana runs on port 3300.', memoryBodyId: 'project' }, new AbortController().signal)
+    expect(result).toMatchObject({ delegated: true, action: 'added', memoryBodyIds: ['project'] })
+    if (embedded) {
+      expect(result).not.toHaveProperty('unembedded')
+      expect(result).not.toHaveProperty('hint')
+    } else {
+      expect(result).toMatchObject({ unembedded: [{ memoryBodyId: 'project', id: 'memory-1' }], hint: expect.stringContaining('Saved without a vector') })
+      // The next step goes through DSH's own storage root and embedding settings, never a terminal command.
+      expect((result as { hint: string }).hint).toContain('Test status in the Mnemon Native embedding settings')
+      expect((result as { hint: string }).hint).not.toContain('--store')
+    }
+  })
+
+  it('lists only the memories a run saved without a vector, and none for a skipped duplicate (#388)', async () => {
+    const resultTools = toolRegistry()
+    const host = observedSubagents(child => {
+      emitSuccessfulToolResult(resultTools, child, 'mnemon_remember', { content: 'Grafana runs on port 3300.', memoryBodyId: 'project' }, {
+        action: 'added', id: 'memory-1', embedded: true, memoryBodyId: 'project',
+      })
+      emitSuccessfulToolResult(resultTools, child, 'mnemon_remember', { content: 'Prometheus runs on port 9090.', memoryBodyId: 'ops' }, {
+        action: 'added', id: 'memory-2', embedded: false, memoryBodyId: 'ops',
+      })
+      // A duplicate skip carries no embedded field at all.
+      emitSuccessfulToolResult(resultTools, child, 'mnemon_remember', { content: 'Grafana runs on port 3300.', memoryBodyId: 'project' }, {
+        action: 'skipped', memoryBodyId: 'project',
+      })
+    }, 'completed', { action: 'stored', summary: 'Saved two memories.', memoryBodyIds: ['project', 'ops'] })
+    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(), resultTools.value)
+    const result = await coordinator.remember(parent(), { content: 'Monitoring ports.' }, new AbortController().signal)
+    expect(result).toMatchObject({ unembedded: [{ memoryBodyId: 'ops', id: 'memory-2' }] })
+    expect((result as { unembedded: unknown[] }).unembedded).toHaveLength(1)
+  })
+
   it.each(['accepted', 'candidate', 'partial', 'unknown', 'failed'])('does not recover %s completion as stored', async completion => {
     const resultTools = toolRegistry()
-    const host = observedSubagents(resultTools, child => {
+    const host = observedSubagents(child => {
       emitSuccessfulToolResult(resultTools, child, 'mnemon_remember', { content: 'Pending fact.', memoryBodyId: 'project' }, {
         action: 'stored', memoryBodyId: 'project', memoryReceipt: { status: 'succeeded', completion },
       })
@@ -1445,7 +1185,7 @@ describe('Mnemon memory subagent coordinator', () => {
 
   it('does not promote an observed accepted receipt using the child summary', async () => {
     const resultTools = toolRegistry()
-    const host = observedSubagents(resultTools, child => {
+    const host = observedSubagents(child => {
       emitSuccessfulToolResult(resultTools, child, 'mnemon_remember', { content: 'Pending fact.', memoryBodyId: 'project' }, {
         action: 'queued', memoryBodyId: 'project', memoryReceipt: { status: 'accepted', completion: 'accepted' },
       })
@@ -1456,7 +1196,7 @@ describe('Mnemon memory subagent coordinator', () => {
 
   it('commits a nested Code Mode receipt only after the enclosing run_code succeeds', async () => {
     const resultTools = toolRegistry()
-    const host = observedSubagents(resultTools, child => {
+    const host = observedSubagents(child => {
       const outerToken = Symbol('run-code')
       emitSuccessfulToolResult(resultTools, child, 'mnemon_remember', { content: 'Use SQLite.' }, {
         action: 'added', memoryBodyId: 'project', memoryBodyName: 'Project',
@@ -1474,7 +1214,7 @@ describe('Mnemon memory subagent coordinator', () => {
 
   it('discards a nested receipt when the enclosing Code Mode call fails', async () => {
     const resultTools = toolRegistry()
-    const host = observedSubagents(resultTools, child => {
+    const host = observedSubagents(child => {
       const outerToken = Symbol('run-code')
       emitSuccessfulToolResult(resultTools, child, 'mnemon_remember', { content: 'Use SQLite.' }, {
         action: 'added', memoryBodyId: 'project', memoryBodyName: 'Project',
@@ -1488,9 +1228,94 @@ describe('Mnemon memory subagent coordinator', () => {
     await expect(coordinator.remember(parent(), { content: 'Use SQLite.' }, new AbortController().signal)).rejects.toThrow('completed without recording its result')
   })
 
+  it('names the space a write inside a failed Code Mode program went to, not the one the writer claims (#387)', async () => {
+    const resultTools = toolRegistry()
+    const host = observedSubagents(child => {
+      const outerToken = Symbol('run-code')
+      emitSuccessfulToolResult(resultTools, child, 'mnemon_remember', { content: 'Use SQLite.', memoryBodyId: 'project' }, {
+        action: 'added', id: 'memory-1', memoryBodyId: 'project', memoryBodyName: 'Project',
+      }, outerToken)
+      resultTools.emit('tools/result', {
+        name: 'run_code', arguments: {}, token: outerToken, agent: child, signal: new AbortController().signal,
+      }, { isError: true })
+    }, 'completed', { action: 'stored', summary: 'Saved in Elsewhere.', memoryBodyIds: ['elsewhere'] })
+    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(), resultTools.value)
+    const result = await coordinator.remember(parent(), { content: 'Use SQLite.' }, new AbortController().signal)
+    expect(result).toMatchObject({ action: 'stored', memoryBodyIds: ['project'] })
+  })
+
+  it.each([
+    ['stored', 'unknown'],
+    ['skipped', 'skipped'],
+  ])('lands nowhere when no receipt shows a write, and reports a claimed %s as %s (#387)', async (claimed, reported) => {
+    const resultTools = toolRegistry()
+    const host = observedSubagents(() => {}, 'completed', { action: claimed, summary: 'Saved in Trials.', memoryBodyIds: ['trials'] })
+    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(), resultTools.value)
+    const result = await coordinator.remember(parent(), { content: 'Use SQLite.' }, new AbortController().signal)
+    expect(result).toMatchObject({ action: reported, memoryBodyIds: [] })
+    expect(result).not.toHaveProperty('activatedMemoryBodyIds')
+  })
+
+  it('checks a named space before any writer runs, and switches one on only for the user (#387)', async () => {
+    const spaces = service()
+    const catalog = spaces.bodyDirectory()
+    const archive = { ...catalog.items[0]!, id: 'archive', name: 'Archive', active: false }
+    const remote = { ...catalog.items[0]!, id: 'remote', name: 'Remote', providerEnabled: false, provider: { id: 'mem0', label: 'Mem0', capabilities: { remember: true } } }
+    const readOnly = { ...catalog.items[0]!, id: 'readonly', name: 'Read only', provider: { id: 'openviking', label: 'OpenViking', capabilities: { remember: false } } }
+    vi.mocked(spaces.bodyDirectory).mockReturnValue({ ...catalog, items: [...catalog.items, archive, remote, readOnly] } as never)
+    const host = subagents({ action: 'stored', summary: 'Saved.', memoryBodyIds: ['archive'] })
+    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(undefined, spaces), toolRegistry().value)
+    const signal = new AbortController().signal
+    await expect(coordinator.remember(parent(), { content: 'x', memoryBodyId: 'missing' }, signal)).rejects.toThrow(
+      'Memory Space "missing" does not exist. Name one by its id: "project" (项目记忆空间), "archive" (Archive, switched off), "remote" (Remote), "readonly" (Read only).')
+    await expect(coordinator.remember(parent(), { content: 'x', memoryBodyId: 'remote' }, signal)).rejects.toThrow('Memory Space "remote" uses Mem0, which is turned off on the DSH Mnemon page under Plugins.')
+    await expect(coordinator.remember(parent(), { content: 'x', memoryBodyId: 'readonly' }, signal)).rejects.toThrow('Memory Space "readonly" (OpenViking) does not take writes.')
+    await expect(coordinator.remember(parent(), { content: 'x', memoryBodyId: 'archive' }, signal)).rejects.toThrow(
+      'Memory Space "archive" (Archive) is switched off, and a write would switch it back on. If the user wants it back, switch it on first with mnemon_memory_body_update (active: true); otherwise name an active space.')
+    expect(host.start).not.toHaveBeenCalled()
+    await coordinator.remember(parent(), { content: 'x', memoryBodyId: 'archive' }, signal, { activateTarget: true })
+    expect(host.start).toHaveBeenCalledOnce()
+  })
+
+  it('writes nothing when it cannot read the Memory Space directory (#387)', async () => {
+    const spaces = service()
+    vi.mocked(spaces.bodyDirectory).mockImplementation(() => { throw new Error('registry unreadable') })
+    const host = subagents({ action: 'stored', summary: 'Saved.', memoryBodyIds: ['project'] })
+    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(undefined, spaces), toolRegistry().value)
+    await expect(coordinator.remember(parent(), { content: 'x' }, new AbortController().signal)).rejects.toThrow('The Memory Space directory could not be read, so nothing was saved: registry unreadable')
+    expect(host.start).not.toHaveBeenCalled()
+  })
+
+  it('holds a write to its named space, and keeps a write without one off switched-off spaces (#387)', () => {
+    const call = (name: string, args: Record<string, unknown>) => ({ name, arguments: args }) as unknown as ToolExecution
+    const named = spaceWriteGuard('project', new Set(['archive']))
+    expect(named(call('mnemon_remember', { memoryBodyId: 'project' }))).toBeUndefined()
+    expect(named(call('mnemon_remember', { memoryBodyId: 'archive' }))).toBe(
+      'This write was requested for Memory Space "project". Call mnemon_remember with memoryBodyId "project", or finish without writing and say why it does not fit.')
+    expect(named(call('mnemon_link', { sourceId: 'a', targetId: 'b' }))).toContain('Call mnemon_link with memoryBodyId "project"')
+    expect(named(call('mnemon_link', { sourceId: 'a', targetId: 'b', memoryBodyId: 'project' }))).toBeUndefined()
+    expect(named(call('mnemon_memory_body_create', { name: 'New' }))).toContain('so it creates or changes no space')
+    expect(named(call('mnemon_memory_body_update', { memoryBodyId: 'project', description: 'x' }))).toContain('so it creates or changes no space')
+    expect(named(call('mnemon_recall', { query: 'x' }))).toBeUndefined()
+    const open = spaceWriteGuard(undefined, new Set(['archive']))
+    expect(open(call('mnemon_remember', { memoryBodyId: 'project' }))).toBeUndefined()
+    // Without an id the Source writes only to the one active space.
+    expect(open(call('mnemon_remember', {}))).toBeUndefined()
+    expect(open(call('mnemon_remember', { memoryBodyId: 'archive' }))).toBe(
+      'Memory Space "archive" is switched off, and a write would switch it on. Write to an active space, or finish without writing and say which space would fit.')
+    expect(open(call('mnemon_link', { sourceId: 'a', targetId: 'b', memoryBodyId: 'archive' }))).toContain('Memory Space "archive" is switched off')
+    expect(open(call('mnemon_memory_body_update', { memoryBodyId: 'archive', active: true }))).toBe('Memory Space "archive" is switched off; only the user switches it on.')
+    expect(open(call('mnemon_memory_body_update', { memoryBodyId: 'archive', description: 'Older trials.' }))).toBeUndefined()
+    // Saving a memory never merges spaces: a merge switches spaces on and off.
+    for (const guard of [named, open]) {
+      expect(guard(call('mnemon_memory_body_merge', { targetMemoryBodyId: 'project', sourceMemoryBodyIds: ['other'] }))).toBe(
+        'Saving a memory never merges Memory Spaces; a merge is a request of its own. Write the memory, or finish without writing.')
+    }
+  })
+
   it('does not recover partial or failed child runs from unrelated successful tools', async () => {
     const resultTools = toolRegistry()
-    const partial = observedSubagents(resultTools, child => {
+    const partial = observedSubagents(child => {
       emitSuccessfulToolResult(resultTools, child, 'mnemon_memory_body_create', { name: 'Project', description: 'Project decisions.' }, {
         id: 'project', name: 'Project', description: 'Project decisions.',
       })
@@ -1499,7 +1324,7 @@ describe('Mnemon memory subagent coordinator', () => {
     await expect(partialCoordinator.remember(parent(), { content: 'Use SQLite.' }, new AbortController().signal)).rejects.toThrow('completed without recording its result')
 
     const failedTools = toolRegistry()
-    const failed = observedSubagents(failedTools, child => {
+    const failed = observedSubagents(child => {
       emitSuccessfulToolResult(failedTools, child, 'mnemon_remember', { content: 'Use SQLite.' }, {
         action: 'added', memoryBodyId: 'project', memoryBodyName: 'Project',
       })
@@ -1516,11 +1341,14 @@ describe('Mnemon memory subagent coordinator', () => {
   })
 
   it('delegates writes with mutation tools and returns a compact receipt', async () => {
-    const host = subagents({ summary: 'Stored in project.', action: 'stored', memoryBodyIds: ['project'] })
-    const coordinator = createCoordinator(host.value)
+    const resultTools = toolRegistry()
+    const host = observedSubagents(child => {
+      emitSuccessfulToolResult(resultTools, child, 'mnemon_remember', { content: 'Durable choice', memoryBodyId: 'project' }, { action: 'added', memoryBodyId: 'project' })
+    }, 'completed', { summary: 'Stored in project.', action: 'stored', memoryBodyIds: ['project'] })
+    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(), resultTools.value)
     await expect(coordinator.remember(parent(), { content: 'Durable choice' }, new AbortController().signal)).resolves.toMatchObject({
       delegated: true,
-      action: 'stored',
+      action: 'added',
       memoryBodyIds: ['project'],
     })
     expect(host.start).toHaveBeenCalledWith('spawn', expect.objectContaining({
@@ -1551,7 +1379,7 @@ describe('Mnemon memory subagent coordinator', () => {
     // DSH publishes the child while the provider starts it.
     const publishing: HostSubagentsService = { ...host.value, async start(provider, request) {
       registry.publish(child, request.parent)
-      return host.value.start(provider, request)
+      return host.value.start!(provider, request)
     } }
     const coordinator = new MnemonSubagentCoordinator(publishing, runtimeSource(), registry.value)
     await coordinator.remember(parent(), { content: 'Durable choice' }, new AbortController().signal)
@@ -1687,162 +1515,6 @@ describe('Mnemon memory subagent coordinator', () => {
     await expect(createCoordinator(invalid.value, runtime).maintainMetadata(parent(), ['product'], new AbortController().signal)).resolves.toMatchObject({ updates: [] })
   })
 
-  it('reviews without a fork provider using bounded spawn context (issue 255)', async () => {
-    const host = subagents({ summary: 'No mutation needed.', action: 'skipped', memoryBodyIds: [] })
-    const coordinator = createCoordinator(host.value)
-    await expect(coordinator.review(parent(), new AbortController().signal)).resolves.toMatchObject({ provider: 'spawn', action: 'skipped' })
-    expect(host.start).toHaveBeenCalledOnce()
-    expect(host.start).toHaveBeenCalledWith('spawn', expect.objectContaining({ agentOptions: { maxTokens: 4096 } }))
-  })
-
-  it.each(['spawn', 'fork'] as const)('keeps scoped Team %s startup failures closed without replay (issue 275)', async provider => {
-    const host = subagents(undefined, 'error', ['spawn', 'fork'])
-    host.start.mockRejectedValueOnce(new Error('Team policy startup failed'))
-    const runtime = runtimeSource()
-    Object.assign(runtime.config.idleReview, { provider, agentTeams: 'scoped' })
-    const coordinator = createCoordinator(host.value, runtime)
-    const lead = parent()
-    lead.ctx = { get: () => ({}), tools: { get: () => ({}) } } as never
-    await expect(coordinator.review(lead, new AbortController().signal)).rejects.toMatchObject({
-      message: 'Team policy startup failed', review: { status: 'failed', provider, receipts: [] },
-    })
-    expect(host.start).toHaveBeenCalledOnce()
-    expect(coordinator.snapshot()).toMatchObject({ reviews: 0, failures: 1 })
-    const request = host.start.mock.calls[0]![1]!
-    expect(request.maxDepth).toBe(1)
-    expect(request.toolFilter?.allow).not.toEqual(expect.arrayContaining(['spawn_teammate']))
-    expect(request.persona).toContain('Those capabilities remain unavailable')
-  })
-
-  it.each(['spawn', 'skip'] as const)('handles an unavailable fork before startup with %s policy', async fallback => {
-    const host = subagents({ summary: 'No mutation.', action: 'skipped', memoryBodyIds: [] })
-    const runtime = runtimeSource()
-    Object.assign(runtime.config.idleReview, { provider: 'fork', fallback })
-    const coordinator = createCoordinator(host.value, runtime)
-    await expect(coordinator.review(parent(), new AbortController().signal)).resolves.toMatchObject({ delegated: fallback === 'spawn', action: 'skipped' })
-    expect(host.start).toHaveBeenCalledTimes(fallback === 'spawn' ? 1 : 0)
-    expect(coordinator.snapshot().failures).toBe(0)
-  })
-
-  it('does not report review success when child disposal fails', async () => {
-    const host = subagents({ summary: 'No mutation.', action: 'skipped', memoryBodyIds: [] })
-    host.dispose.mockRejectedValueOnce(new Error('child disposal failed'))
-    const coordinator = createCoordinator(host.value)
-    await expect(coordinator.review(parent(), new AbortController().signal)).rejects.toMatchObject({
-      message: 'child disposal failed', review: { status: 'failed', receipts: [] },
-    })
-    expect(coordinator.snapshot()).toMatchObject({ failures: 1, reviews: 0 })
-  })
-
-  it.each([false, true])('retains own committed receipts after a failed review without replay, Code Mode=%s', async codeMode => {
-    const registry = toolRegistry()
-    const child = { ...parent('subagent'), id: 'review-child', ctx: { tools: { guard: () => () => {} } } } as unknown as HostAgent
-    const host = subagents(undefined, 'error', ['fork', 'spawn'])
-    host.start.mockImplementationOnce(async (_provider, request) => {
-      registry.publish(child, request!.parent)
-      const token = Symbol('outer Code Mode')
-      const committed = { action: 'created', document: { id: 'document-committed' }, memoryReceipt: { completion: 'committed', status: 'succeeded', committedAt: '2026-09-16T00:00:00Z' } }
-      registry.emit('tools/result', { agent: child, name: 'mnemon_document_create', arguments: { title: 'private title' }, ...(codeMode ? { parent: token } : {}) }, { value: committed })
-      registry.emit('tools/result', { agent: { ...child, id: 'unrelated-child' }, name: 'mnemon_document_create' }, { value: { ...committed, document: { id: 'unrelated-document' } } })
-      registry.emit('tools/result', { agent: child, name: 'mnemon_runtime_memory', arguments: { target: 'memory' } }, { value: { action: 'added', revision: 'runtime-revision' } })
-      registry.emit('tools/result', { agent: child, name: 'mnemon_runtime_memory' }, { value: { action: 'added' }, isError: true })
-      if (codeMode) registry.emit('tools/result', { agent: child, name: 'run_code', token }, { isError: true })
-      return { id: child.id, localAgent: child, result: Promise.resolve({ output: [], structured: undefined, stopReason: 'error', diagnostic: 'TeamError: lost membership' }), dispose: host.dispose }
-    })
-    const runtime = runtimeSource()
-    runtime.config.idleReview.provider = 'fork'
-    const coordinator = new MnemonSubagentCoordinator(host.value, runtime, registry.value)
-    await expect(coordinator.review(parent(), new AbortController().signal)).rejects.toMatchObject({
-      message: expect.stringContaining('TeamError'), review: { status: 'partial', runId: child.id, provider: 'fork', receipts: [
-        { tool: 'mnemon_document_create', action: 'created', documentId: 'document-committed' },
-        { tool: 'mnemon_runtime_memory', action: 'added', target: 'memory', revision: 'runtime-revision' },
-      ] },
-    })
-    expect(host.start).toHaveBeenCalledOnce()
-    expect(host.dispose).toHaveBeenCalledOnce()
-    expect(coordinator.snapshot()).toMatchObject({ failures: 1, reviews: 0 })
-  })
-
-  it('reviews a completed full-context checkpoint through fork with a maintenance-only tool set', async () => {
-    const host = subagents({ summary: 'No mutation needed.', action: 'skipped', memoryBodyIds: [] }, 'completed', ['spawn', 'fork'])
-    const runtime = runtimeSource()
-    runtime.config.idleReview.provider = 'fork'
-    const coordinator = createCoordinator(host.value, runtime)
-
-    await expect(coordinator.review(parent(), new AbortController().signal)).resolves.toMatchObject({
-      delegated: true,
-      provider: 'fork',
-      action: 'skipped',
-    })
-    expect(host.start).toHaveBeenCalledWith('fork', expect.objectContaining({
-      toolFilter: { allow: expect.arrayContaining(['mnemon_document_search', 'mnemon_runtime_memory', 'mnemon_document_create']) },
-      persona: expect.stringContaining('idle checkpoint reviewer'),
-      prompt: [{ type: 'text', text: 'Review the inherited completed checkpoint now.' }],
-    }))
-    const reviewCall = (host.start.mock.calls[0] as unknown as [string, { persona: string; toolFilter: { allow: string[] } }])[1]
-    expect(reviewCall.persona).toContain('Never move a document to cold archive in this pass')
-    expect(reviewCall.persona).toContain('Deep Recall is unavailable after the parent TurnView closes')
-    expect(reviewCall.persona).toContain('Reuse complete evidence already present in the inherited checkpoint')
-    expect(reviewCall.persona).toContain('skip the candidate when that is insufficient')
-    expect(reviewCall.persona).not.toContain('Memory View')
-    expect(reviewCall.persona).toContain('Never update or replace an existing document')
-    expect(reviewCall.toolFilter.allow).not.toContain('mnemon_document_manage')
-    expect(reviewCall.toolFilter.allow).not.toContain('mnemon_view_action')
-    expect(reviewCall.toolFilter.allow).not.toContain('mnemon_forget')
-    expect(reviewCall.toolFilter.allow).not.toContain('mnemon_recall')
-    expect(reviewCall.toolFilter.allow).not.toContain('mnemon_related')
-    expect(reviewCall.toolFilter.allow).not.toContain('mnemon_memory_bodies')
-    expect(reviewCall.toolFilter.allow).not.toContain('mnemon_memory_zoom')
-    expect(coordinator.snapshot()).toMatchObject({ reviews: 1, writes: 0, lastOperation: 'review' })
-  })
-
-  it('keeps project records out of hot memory and considers a Document first (#319)', async () => {
-    const host = subagents({ summary: 'No mutation needed.', action: 'skipped', memoryBodyIds: [] })
-    const coordinator = createCoordinator(host.value)
-    await coordinator.review(parent(), new AbortController().signal)
-    const { persona } = (host.start.mock.calls[0] as unknown as [string, { persona: string }])[1]
-    expect(persona).toContain('Record each piece of knowledge in one layer')
-    expect(persona).toContain('Project records never qualify')
-    expect(persona).toContain('target=memory only for a compact rule the user stated')
-    expect(persona).not.toContain('stable project, environment, decisions')
-    expect(persona.indexOf('Project Documents:')).toBeLessThan(persona.indexOf('Hot memory is loaded'))
-    // The bounded spawn checkpoint keeps its own wording.
-    expect(persona).toContain('Reuse complete evidence already present in the supplied bounded checkpoint')
-  })
-
-  it('refuses a second layer inside one review pass through the child guard (#319)', async () => {
-    const host = subagents({ summary: 'Created one document.', action: 'created', memoryBodyIds: [] })
-    const registry = toolRegistry()
-    let guard: ((execution: ToolExecution) => string | undefined) | undefined
-    const published: HostSubagentsService = { ...host.value, async start(provider, request) {
-      const run = await host.value.start(provider, request)
-      const child = { ...parent('subagent'), id: run.id, ctx: { tools: { guard: (callback: typeof guard) => { guard = callback; return () => {} } } } } as unknown as HostAgent
-      registry.publish(child, request.parent)
-      return { ...run, localAgent: child }
-    } }
-    const coordinator = new MnemonSubagentCoordinator(published, runtimeSource(), registry.value)
-    await coordinator.review(parent(), new AbortController().signal)
-    const call = (name: string, args: unknown) => guard!({ name, arguments: args, signal: new AbortController().signal })
-    expect(call('mnemon_document_search', { query: 'boot account resolution' })).toBeUndefined()
-    expect(call('mnemon_document_create', { title: 'Boot account resolution' })).toBeUndefined()
-    expect(call('mnemon_runtime_memory', { action: 'add', target: 'user', content: 'Prefers short answers.' })).toBeUndefined()
-    expect(call('mnemon_runtime_memory', { action: 'add', target: 'memory', content: 'Boot entries never run the panel as root.' })).toContain('already created a Document')
-  })
-
-  it('withholds runtime memory from idle review when it is switched off', async () => {
-    const host = subagents({ summary: 'No mutation needed.', action: 'skipped', memoryBodyIds: [] })
-    const runtime = runtimeSource()
-    runtime.config.idleReview.runtimeMemory = false
-    const coordinator = createCoordinator(host.value, runtime)
-    await expect(coordinator.review(parent(), new AbortController().signal)).resolves.toMatchObject({ delegated: true, action: 'skipped' })
-    const request = (host.start.mock.calls[0] as unknown as [string, { persona: string; toolFilter: { allow: string[] } }])[1]
-    expect(request.toolFilter.allow).toEqual(expect.arrayContaining(['mnemon_document_search', 'mnemon_document_create']))
-    expect(request.toolFilter.allow).not.toContain('mnemon_runtime_memory')
-    expect(request.persona).toContain('Runtime memory is off for idle review')
-    expect(request.persona).not.toContain('mnemon_runtime_memory')
-    expect(request.persona).toContain('Never update or replace an existing document')
-  })
-
   it('answers from pre-recalled evidence without granting any Mnemon retrieval tools', async () => {
     const host = subagents({ answer: '项目使用 SQLite。', citations: ['project/m1', 'project/missing'] })
     const coordinator = createCoordinator(host.value)
@@ -1916,625 +1588,6 @@ describe('Mnemon memory subagent coordinator', () => {
     expect(f.spaces.forget).not.toHaveBeenCalled()
   })
 
-  it('uses bounded routing excerpts, then batch-archives exact sources and commits atomically', async () => {
-    const plan = maintenancePlan()
-    plan.entries[1]!.content = `发布历史 ${'金丝雀门禁'.repeat(500)}`
-    plan.pending = { content: `未提交变更 ${'待'.repeat(2_000)}`, importance: 'normal' }
-    const structured = {
-      summary: 'Route both committed entries to project memory.',
-      action: 'planned',
-      routes: [{ sourceIndexes: [1, 2], memoryBodyId: 'project' }],
-    }
-    const resultTools = toolRegistry()
-    const host = subagents(structured)
-    const runtime = {
-      mutate: vi.fn().mockRejectedValueOnce(capacityError('memory', plan.used, plan.projected, plan.limit)),
-      planMaintenance: vi.fn(async () => plan),
-      compactAndMutate: vi.fn(async () => ({
-        success: true,
-        message: 'Entry added.',
-        target: 'memory',
-        entryCount: 2,
-        usage: { used: 120, limit: 10_240 },
-        added: plan.pending!.content,
-      })),
-    } as unknown as RuntimeOperations
-    const memoryService = service()
-    addSecondWritableBody(memoryService)
-    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(runtime, memoryService) as never, resultTools.value)
-    const request = { action: 'add', target: 'memory', content: plan.pending!.content } as const
-
-    await expect(coordinator.runtime(parent(), request, new AbortController().signal)).resolves.toMatchObject({
-      added: plan.pending.content,
-      maintenance: { kind: 'mnemon-archive', provider: 'spawn', memoryBodyIds: ['project'] },
-    })
-    expect(host.start).toHaveBeenCalledWith('spawn', expect.objectContaining({
-      toolFilter: { allow: ['mnemon_subagent_result'] },
-      agentOptions: { maxTokens: 8_192 },
-    }))
-    const migrationCall = (host.start.mock.calls[0] as unknown as [string, { prompt: Array<{ text: string }>; persona: string; toolFilter: { allow: string[] } }])[1]
-    const migrationPrompt = migrationCall.prompt[0]!.text
-    expect(migrationPrompt).toContain('Route this bounded MEMORY.md archive batch now')
-    expect(migrationPrompt).toContain('Project uses pnpm.')
-    expect(migrationPrompt).toContain('发布历史')
-    expect(migrationPrompt).toContain('[... host-truncated routing excerpt ...]')
-    expect(migrationPrompt).not.toContain(plan.pending.content)
-    expect(migrationPrompt).not.toContain(plan.entries[1]!.content)
-    expect(migrationPrompt).toContain('id=project')
-    expect(migrationPrompt).toContain('id=release')
-    expect(migrationPrompt).toContain('<runtime-memory-routing-excerpts>')
-    expect(Buffer.byteLength(migrationPrompt, 'utf8')).toBeLessThan(8 * 1024)
-    expect(migrationCall.persona).toContain('proposal has no data-plane authority')
-    expect(migrationCall.persona).toContain('bulk-imports exact source entries')
-    expect(migrationCall.persona).toContain('Excerpts may be host-truncated')
-    expect(migrationCall.persona).toContain('USER.md preferences are outside this task and must never enter')
-    expect(migrationCall.persona).toContain('Do not call task tools')
-    expect(migrationCall.persona).not.toContain('<runtime-memory-routing-excerpts>')
-    expect(migrationPrompt).not.toMatch(/catalog_json|runtime_entries_json|pending_mutation_json|current_usage_json|created_at|markdownPath|dbPath/)
-    const resultSchema = delegatedResultSchema(migrationCall)
-    expect(JSON.stringify(resultSchema)).not.toContain('compactedEntries')
-    expect(memoryService.rememberMany).toHaveBeenCalledOnce()
-    expect(memoryService.rememberMany).toHaveBeenCalledWith([
-      { content: plan.entries[0]!.content, category: 'context', importance: 3, source: 'agent', memoryBodyId: 'project' },
-      { content: plan.entries[1]!.content, category: 'context', importance: 5, source: 'agent', memoryBodyId: 'project' },
-    ], expect.any(AbortSignal))
-    expect(memoryService.remember).not.toHaveBeenCalled()
-    expect(memoryService.createBody).not.toHaveBeenCalled()
-    expect(runtime.compactAndMutate).toHaveBeenCalledWith(
-      plan.revision,
-      request,
-      plan.entries.map(({ content, importance }) => ({ content, importance })),
-      expect.any(Number),
-      expect.arrayContaining([
-        expect.objectContaining({
-          source: expect.objectContaining({ reference: `runtime:${plan.revision}:memory:1` }),
-          destination: expect.objectContaining({ layerId: 'memory-spaces', reference: expect.stringContaining('memory-space:project/item:stored-') }),
-        }),
-      ]),
-    )
-    expect(runtime.mutate).toHaveBeenCalledOnce()
-    expect(coordinator.snapshot()).toMatchObject({ migrations: 1, lastOperation: 'migration' })
-  })
-
-  it('completes the dense Chinese capacity reproduction without starting a model worker', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'dsh-mnemon-runtime-integration-'))
-    temporaryDirectories.push(directory)
-    const sources = await sourceFixture({ dataDir: directory, workspace: directory })
-    releases.push(sources.dispose)
-    const runtime = managedSession(sources.runtime)
-    const anchor = `项目锚点 ${'a'.repeat(220)}`
-    const archived = `历史约束 ${'中'.repeat(2_550)}`
-    const pending = `新增约束 ${'文'.repeat(2_550)}`
-    await runtime.mutate('mutate', { action: 'add', target: 'memory', content: anchor })
-    await runtime.mutate('mutate', { action: 'add', target: 'memory', content: archived })
-    const host = subagents(undefined)
-    const memoryService = service()
-    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(runtime, memoryService) as never, toolRegistry().value)
-
-    await expect(coordinator.runtime(parent(), { action: 'add', target: 'memory', content: pending }, new AbortController().signal)).resolves.toMatchObject({
-      added: pending,
-      maintenance: { kind: 'mnemon-archive', provider: 'host', memoryBodyIds: ['project'] },
-    })
-    expect(host.start).not.toHaveBeenCalled()
-    expect(memoryService.rememberMany).toHaveBeenCalledOnce()
-    expect(vi.mocked(memoryService.rememberMany).mock.calls[0]![0].map(request => request.content)).toEqual([anchor, archived])
-    expect(memoryService.remember).not.toHaveBeenCalled()
-    expect((await runtime.read<RuntimeMemorySnapshot>('snapshot')).entries.map(entry => entry.content)).toEqual([pending])
-    expect(coordinator.snapshot()).toMatchObject({ migrations: 1, lastOperation: 'migration', lastRunId: expect.stringMatching(/^host-/) })
-  })
-
-  it('fails before model work when no existing active writable Memory Space can receive an archive', async () => {
-    const plan = maintenancePlan()
-    const host = subagents(undefined)
-    const runtime = {
-      mutate: vi.fn().mockRejectedValueOnce(capacityError('memory', plan.used, plan.projected, plan.limit)),
-      planMaintenance: vi.fn(async () => plan),
-      compactAndMutate: vi.fn(),
-    } as unknown as RuntimeOperations
-    const memoryService = service()
-    vi.mocked(memoryService.bodyDirectory).mockReturnValue({
-      ...memoryService.bodyDirectory(),
-      items: [],
-      total: 0,
-      activeCount: 0,
-    })
-    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(runtime, memoryService) as never, toolRegistry().value)
-
-    await expect(coordinator.runtime(parent(), { action: 'add', target: 'memory', content: plan.pending!.content }, new AbortController().signal))
-      .rejects.toThrow('existing active writable Memory Space')
-    expect(host.start).not.toHaveBeenCalled()
-    expect(memoryService.rememberMany).not.toHaveBeenCalled()
-    expect(memoryService.remember).not.toHaveBeenCalled()
-    expect(runtime.compactAndMutate).not.toHaveBeenCalled()
-  })
-
-  it.each(['async-extracting', 'no-forget'])('preflights runtime archive destinations before side effects (issue 240): %s', async capability => {
-    const plan = maintenancePlan()
-    const runtime = {
-      mutate: vi.fn().mockRejectedValue(capacityError('memory', plan.used, plan.projected, plan.limit)),
-      planMaintenance: vi.fn(async () => plan),
-      compactAndMutate: vi.fn(),
-    } as unknown as RuntimeOperations
-    const spaces = service()
-    const body = spaces.bodyDirectory().items[0]!
-    if (capability === 'async-extracting') body.provider.capabilities.writeMode = 'async-extracting'
-    else body.provider.capabilities.forget = false
-    vi.mocked(spaces.rememberMany).mockImplementation(async requests => requests.map(() => ({ action: 'queued', operationId: 'accepted-before-error' })))
-    const host = subagents(undefined)
-    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(runtime, spaces), toolRegistry().value)
-    for (let attempt = 0; attempt < 2; attempt++) {
-      await expect(coordinator.runtime(parent(), { action: 'add', target: 'memory', content: plan.pending!.content }, new AbortController().signal))
-        .rejects.toThrow(/exact writes.*safe forget.*memoryLimitBytes/)
-    }
-    expect(spaces.rememberMany).not.toHaveBeenCalled()
-    expect(spaces.forget).not.toHaveBeenCalled()
-    expect(runtime.compactAndMutate).not.toHaveBeenCalled()
-    expect(host.start).not.toHaveBeenCalled()
-  })
-
-  it('uses only the safe destination in a mixed exact and async Provider catalog', async () => {
-    const f = runtimeArchiveFixture()
-    addSecondWritableBody(f.spaces)
-    f.spaces.bodyDirectory().items[1]!.provider = { ...f.spaces.bodyDirectory().items[1]!.provider,
-      id: 'hindsight', capabilities: { ...f.spaces.bodyDirectory().items[1]!.provider.capabilities, writeMode: 'async-extracting' } }
-    await expect(f.archive()).resolves.toMatchObject({ maintenance: { memoryBodyIds: ['project'], provider: 'host' } })
-    expect(vi.mocked(f.spaces.rememberMany).mock.calls.flatMap(([requests]) => requests.map(item => item.memoryBodyId))).toEqual(['project', 'project'])
-    expect(f.host.start).not.toHaveBeenCalled()
-  })
-
-  it('rechecks every destination before starting the first archive write', async () => {
-    const f = runtimeArchiveFixture()
-    const catalog = f.spaces.bodyDirectory()
-    vi.mocked(f.spaces.bodyDirectory).mockReturnValueOnce(catalog).mockReturnValue({ ...catalog, items: [] })
-    await expect(f.archive()).rejects.toThrow('no longer eligible; no archive writes were attempted')
-    expect(f.spaces.rememberMany).not.toHaveBeenCalled()
-  })
-
-  it('rechecks the fallback destination when an invalid routing response follows deactivation', async () => {
-    const f = runtimeArchiveFixture()
-    addSecondWritableBody(f.spaces)
-    f.host.start.mockImplementationOnce(async () => {
-      f.spaces.bodyDirectory().items[0]!.active = false
-      return { id: 'invalid-after-deactivation', result: Promise.resolve({ output: [], stopReason: 'completed', structured: {
-        action: 'planned', summary: 'Invalid routing after destination deactivation.', routes: [],
-      } }), dispose: vi.fn(async () => {}) }
-    })
-    await expect(f.archive()).rejects.toThrow('no longer eligible; no archive writes were attempted')
-    expect(f.host.start).toHaveBeenCalledOnce()
-    expect(f.spaces.rememberMany).not.toHaveBeenCalled()
-    expect(f.runtime.compactAndMutate).not.toHaveBeenCalled()
-  })
-
-  it('cleans every proven-new receipt when a later archive receipt is invalid', async () => {
-    const f = runtimeArchiveFixture()
-    vi.mocked(f.spaces.rememberMany).mockResolvedValueOnce([
-      { action: 'added', id: 'new-index', memoryBodyId: 'project' },
-      { action: 'queued', operationId: 'unknown-index', memoryBodyId: 'project' },
-    ])
-    await expect(f.archive()).rejects.toThrow('did not commit synchronously')
-    expect(f.spaces.forget).toHaveBeenCalledExactlyOnceWith('new-index', expect.any(AbortSignal), 'project')
-    expect(f.runtime.compactAndMutate).not.toHaveBeenCalled()
-  })
-
-  it('compensates an earlier destination when a later Provider write throws', async () => {
-    const f = runtimeArchiveFixture()
-    addSecondWritableBody(f.spaces)
-    f.host.start.mockResolvedValueOnce({ id: 'two-spaces', result: Promise.resolve({ output: [], stopReason: 'completed', structured: {
-      action: 'planned', summary: 'Split archive.', routes: [{ sourceIndexes: [1], memoryBodyId: 'project' }, { sourceIndexes: [2], memoryBodyId: 'release' }],
-    } }), dispose: vi.fn(async () => {}) })
-    vi.mocked(f.spaces.rememberMany).mockResolvedValueOnce([{ action: 'added', id: 'first-destination', memoryBodyId: 'project' }]).mockRejectedValueOnce(new Error('later Provider unavailable'))
-    await expect(f.archive()).rejects.toThrow('later Provider unavailable')
-    expect(f.spaces.forget).toHaveBeenCalledExactlyOnceWith('first-destination', expect.any(AbortSignal), 'project')
-    expect(f.runtime.compactAndMutate).not.toHaveBeenCalled()
-  })
-
-  it('cleans new entries after local commit failure but preserves skipped pre-existing entries', async () => {
-    const f = runtimeArchiveFixture()
-    vi.mocked(f.spaces.rememberMany).mockResolvedValueOnce([
-      { action: 'skipped', id: 'pre-existing', memoryBodyId: 'project' },
-      { action: 'added', id: 'new-index', memoryBodyId: 'project' },
-    ])
-    vi.mocked(f.spaces.search).mockResolvedValueOnce({ query: '', mode: 'smart', results: [{ id: 'pre-existing', content: f.plan.entries[0]!.content, memoryBodyId: 'project' } as Insight] })
-    vi.mocked(f.runtime.compactAndMutate).mockRejectedValueOnce(new Error('local commit failed'))
-    await expect(f.archive()).rejects.toThrow('local commit failed')
-    expect(f.spaces.forget).toHaveBeenCalledExactlyOnceWith('new-index', expect.any(AbortSignal), 'project')
-  })
-
-  it('cleans received entries with an independent signal when the caller cancels', async () => {
-    const f = runtimeArchiveFixture()
-    const abort = new AbortController()
-    vi.mocked(f.spaces.rememberMany).mockImplementationOnce(async requests => {
-      abort.abort(new Error('caller canceled'))
-      return requests.map((_request, index) => ({ action: 'added', id: `new-${index}`, memoryBodyId: 'project' }))
-    })
-    await expect(f.archive(abort.signal)).rejects.toThrow('caller canceled')
-    expect(f.spaces.forget).toHaveBeenCalledTimes(2)
-    expect(vi.mocked(f.spaces.forget).mock.calls.every(([, signal]) => signal?.aborted === false)).toBe(true)
-  })
-
-  it('reports failed cleanup and still attempts the remaining created entries', async () => {
-    const f = runtimeArchiveFixture()
-    vi.mocked(f.runtime.compactAndMutate).mockRejectedValueOnce(new Error('local commit failed'))
-    vi.mocked(f.spaces.forget).mockRejectedValueOnce(new Error('cleanup unavailable'))
-    await expect(f.archive()).rejects.toThrow(/cleanup failed.*project.*stored-/)
-    expect(f.spaces.forget).toHaveBeenCalledTimes(2)
-  })
-
-  it.each(['changed', 'unavailable'])('preserves archive entries when the local commit outcome is uncertain: %s', async state => {
-    const f = runtimeArchiveFixture()
-    vi.mocked(f.runtime.compactAndMutate).mockRejectedValueOnce(new Error('transport failed after commit'))
-    vi.mocked(f.runtime.planMaintenance).mockResolvedValueOnce(f.plan).mockResolvedValueOnce(f.plan)
-    if (state === 'changed') vi.mocked(f.runtime.planMaintenance).mockResolvedValueOnce({ ...f.plan, revision: 'committed-revision' })
-    else vi.mocked(f.runtime.planMaintenance).mockRejectedValueOnce(new Error('runtime unavailable'))
-    await expect(f.archive()).rejects.toThrow('uncertain local commit; preserve Memory Space entries')
-    expect(f.spaces.forget).not.toHaveBeenCalled()
-  })
-
-  it('compensates real composed Runtime and Holographic Sources after local commit failure', async () => {
-    const f = await compositionFixture({ runtimeMemory: { memoryLimitBytes: 300 } })
-    releases.push(f.dispose)
-    const body = await f.memorySpace()
-    const spaces = f.graph.source('memory-spaces')
-    await spaces.mutate('body-update', { memoryBodyId: body.id, request: { active: true } })
-    const runtime = f.graph.source('runtime')
-    const content = 'Archive source: ' + 'Keep the source intact. '.repeat(8)
-    await runtime.mutate('mutate', { action: 'add', target: 'memory', content })
-    const before = await runtime.read<RuntimeMemorySnapshot>('snapshot')
-    const coordinator = new MnemonSubagentCoordinator(subagents(undefined).value, f.live, toolRegistry().value)
-    const agent = { ...parent(), session: { header: { cwd: f.workspace }, ...sessionLog() } } as HostAgent
-    const original = SourceSession.prototype.mutateResult
-    const failCommit = vi.spyOn(SourceSession.prototype, 'mutateResult').mockImplementation(function (this: SourceSession, operation, input, signal) {
-      if (this.typeId === 'runtime' && operation === 'compact-and-mutate') return Promise.reject(new Error('injected local commit failure'))
-      return original.call(this, operation, input, signal)
-    })
-    try {
-      await expect(coordinator.runtime(agent, { action: 'add', target: 'memory', content: 'Pending entry: ' + 'Preserve exact facts. '.repeat(5) }, new AbortController().signal)).rejects.toThrow('injected local commit failure')
-    } finally { failCommit.mockRestore() }
-    expect((await runtime.read<RuntimeMemorySnapshot>('snapshot')).revision).toBe(before.revision)
-    const recalled = await spaces.read<{ results: Insight[] }>('search', { query: 'Archive source', memoryBodyIds: [body.id] })
-    expect(recalled.results).toEqual([])
-  })
-
-  it('enforces automatic Memory Space write participation before capacity archival', async () => {
-    const plan = maintenancePlan()
-    const host = subagents(undefined)
-    const runtime = {
-      mutate: vi.fn().mockRejectedValueOnce(capacityError('memory', plan.used, plan.projected, plan.limit)),
-      planMaintenance: vi.fn(async () => plan),
-      compactAndMutate: vi.fn(),
-    } as unknown as RuntimeOperations
-    const memoryService = service()
-    const source = runtimeSource(runtime, memoryService)
-    const graph = source.forAgent(parent())
-    graph.config.memoryTopology.layers['memory-spaces']!.participation.write = 'manual'
-    vi.mocked(source.forAgent).mockReturnValue(graph)
-
-    await expect(new MnemonSubagentCoordinator(host.value, source as never, toolRegistry().value)
-      .runtime(parent(), { action: 'add', target: 'memory', content: plan.pending!.content }, new AbortController().signal))
-      .rejects.toThrow('does not allow automatic write')
-    expect(host.start).not.toHaveBeenCalled()
-    expect(memoryService.rememberMany).not.toHaveBeenCalled()
-    expect(memoryService.remember).not.toHaveBeenCalled()
-  })
-
-  it.each([
-    { action: 'planned', summary: 'Incomplete route.', routes: [{ sourceIndexes: [1], memoryBodyId: 'release' }] },
-    { action: 'planned', summary: 'No routes.', routes: [] },
-    { action: 'planned', summary: 'Unknown target.', routes: [{ sourceIndexes: [1, 2], memoryBodyId: 'invented' }] },
-    { action: 'planned', summary: 'Empty target.', routes: [{ sourceIndexes: [1, 2], memoryBodyId: ' ' }] },
-    { action: 'planned', summary: 'No indexes.', routes: [{ sourceIndexes: [], memoryBodyId: 'release' }] },
-    { action: 'planned', summary: 'Duplicate indexes.', routes: [{ sourceIndexes: [1, 1, 2], memoryBodyId: 'release' }] },
-    { action: 'planned', summary: 'Cross-route duplicate.', routes: [{ sourceIndexes: [1], memoryBodyId: 'release' }, { sourceIndexes: [1, 2], memoryBodyId: 'project' }] },
-    { action: 'planned', summary: 'Out of range.', routes: [{ sourceIndexes: [1, 3], memoryBodyId: 'release' }] },
-    { action: 'failed', summary: 'Router cannot choose.', routes: [] },
-    { action: 'planned', summary: 'Noninteger.', routes: [{ sourceIndexes: [1, 2.5], memoryBodyId: 'release' }] },
-  ])('falls back for invalid runtime routing output (issue 235): $summary', async proposal => {
-    const plan = maintenancePlan()
-    const host = subagents(proposal)
-    const runtime = {
-      mutate: vi.fn().mockRejectedValueOnce(capacityError('memory', plan.used, plan.projected, plan.limit)),
-      planMaintenance: vi.fn(async () => plan),
-      compactAndMutate: vi.fn(async () => ({ success: true, target: 'memory', added: plan.pending!.content, usage: { used: 20, limit: plan.limit } })),
-    } as unknown as RuntimeOperations
-    const memoryService = service()
-    addSecondWritableBody(memoryService)
-    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(runtime, memoryService) as never, toolRegistry().value)
-
-    await expect(coordinator.runtime(parent(), { action: 'add', target: 'memory', content: plan.pending!.content }, new AbortController().signal))
-      .resolves.toMatchObject({ added: plan.pending!.content, maintenance: { memoryBodyIds: ['project'], summary: expect.stringContaining('routed to project deterministically') } })
-    expect(vi.mocked(memoryService.rememberMany).mock.calls.flatMap(([requests]) => requests.map(item => item.memoryBodyId))).toEqual(['project', 'project'])
-    expect(memoryService.remember).not.toHaveBeenCalled()
-    expect(runtime.compactAndMutate).toHaveBeenCalledOnce()
-  })
-
-  it('preserves earlier valid routes when a later chunk restarts its source indexes', async () => {
-    const plan = maintenancePlan('memory', [
-      { content: 'First source ' + 'a'.repeat(500), importance: 'normal' },
-      { content: 'Second source ' + 'b'.repeat(500), importance: 'normal' },
-      { content: 'Third source ' + 'c'.repeat(500), importance: 'critical' },
-    ])
-    const host = subagents({ action: 'planned', summary: 'Local numbering.', routes: [{ sourceIndexes: [1], memoryBodyId: 'release' }] })
-    host.start.mockResolvedValueOnce({ id: 'first-valid', result: Promise.resolve({ output: [], stopReason: 'completed', structured: {
-      action: 'planned', summary: 'Valid first chunk.', routes: [{ sourceIndexes: [1, 2], memoryBodyId: 'release' }],
-    } }), dispose: vi.fn(async () => {}) })
-    const runtime = {
-      mutate: vi.fn().mockRejectedValueOnce(capacityError('memory', plan.used, plan.projected, plan.limit)),
-      planMaintenance: vi.fn(async () => plan),
-      compactAndMutate: vi.fn(async () => ({ success: true, target: 'memory', added: plan.pending!.content, usage: { used: 20, limit: plan.limit } })),
-    } as unknown as RuntimeOperations
-    const spaces = service()
-    addSecondWritableBody(spaces)
-    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(runtime, spaces), toolRegistry().value)
-    const result = await coordinator.runtime(parent(), { action: 'add', target: 'memory', content: plan.pending!.content }, new AbortController().signal)
-    expect(result.maintenance?.summary).toContain('batch 2 routed to project deterministically')
-    expect(vi.mocked(spaces.rememberMany).mock.calls.flatMap(([requests]) => requests.map(item => ({ content: item.content, memoryBodyId: item.memoryBodyId })))).toEqual(
-      plan.entries.map((entry, index) => ({ content: entry.content, memoryBodyId: index < 2 ? 'release' : 'project' })),
-    )
-    expect(runtime.compactAndMutate).toHaveBeenCalledOnce()
-    expect(host.start).toHaveBeenCalledTimes(2)
-    const prompts = (host.start.mock.calls as unknown as Array<[string, { prompt: Array<{ text: string }> }]>).map(([, call]) => call.prompt[0]!.text)
-    expect(prompts[1]).toContain('Allowed source indexes for this batch: 3. Keep these global indexes; never restart numbering.')
-    for (const prompt of prompts) {
-      const excerpt = prompt.split('<runtime-memory-routing-excerpts>\n')[1]!.split('\n</runtime-memory-routing-excerpts>')[0]!
-      for (const entry of excerpt.split('\n§\n')) expect(entry.replace(/^\d+\. \[importance=\w+\] /, '').length).toBeLessThanOrEqual(384)
-    }
-  })
-
-  it('deterministically routes to the default store when the routing model fails, then still commits the archive', async () => {
-    const plan = maintenancePlan()
-    const host = subagents(undefined, 'max-tokens')
-    const runtime = {
-      mutate: vi.fn().mockRejectedValueOnce(capacityError('memory', plan.used, plan.projected, plan.limit)),
-      planMaintenance: vi.fn(async () => plan),
-      compactAndMutate: vi.fn(async () => ({
-        success: true,
-        message: 'Entry added.',
-        target: 'memory',
-        entryCount: 2,
-        usage: { used: 120, limit: 10_240 },
-        added: plan.pending!.content,
-      })),
-    } as unknown as RuntimeOperations
-    const memoryService = service()
-    addSecondWritableBody(memoryService)
-    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(runtime, memoryService) as never, toolRegistry().value)
-
-    await expect(coordinator.runtime(parent(), { action: 'add', target: 'memory', content: plan.pending!.content }, new AbortController().signal))
-      .resolves.toMatchObject({
-        added: plan.pending!.content,
-        // 模型路由失败后，归档仍以 host 兜底完成，不再整体中止。
-        maintenance: { kind: 'mnemon-archive', memoryBodyIds: ['project'] },
-      })
-    expect(host.start).toHaveBeenCalledOnce()
-    // 两条待归档条目全部确定性落到第一个 eligible body（project），Provider 仍收到完整原文。
-    expect(memoryService.rememberMany).toHaveBeenCalledOnce()
-    expect(vi.mocked(memoryService.rememberMany).mock.calls[0]![0].map(request => request.memoryBodyId)).toEqual(['project', 'project'])
-    expect(memoryService.remember).not.toHaveBeenCalled()
-    expect(runtime.compactAndMutate).toHaveBeenCalledOnce()
-  })
-
-  it('does not turn caller cancellation into deterministic archive fallback', async () => {
-    const plan = maintenancePlan()
-    const controller = new AbortController()
-    const host = subagents(undefined, 'max-tokens')
-    host.start.mockImplementationOnce(async () => {
-      controller.abort()
-      return {
-        id: 'child-run-1',
-        result: Promise.resolve({ output: [], structured: undefined, stopReason: 'max-tokens' }),
-        dispose: vi.fn(async () => {}),
-      }
-    })
-    const runtime = {
-      mutate: vi.fn().mockRejectedValueOnce(capacityError('memory', plan.used, plan.projected, plan.limit)),
-      planMaintenance: vi.fn(async () => plan),
-      compactAndMutate: vi.fn(),
-    } as unknown as RuntimeOperations
-    const memoryService = service()
-    addSecondWritableBody(memoryService)
-    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(runtime, memoryService) as never, toolRegistry().value)
-
-    await expect(coordinator.runtime(parent(), { action: 'add', target: 'memory', content: plan.pending!.content }, controller.signal))
-      .rejects.toMatchObject({ name: 'AbortError' })
-    expect(memoryService.rememberMany).not.toHaveBeenCalled()
-    expect(runtime.compactAndMutate).not.toHaveBeenCalled()
-  })
-
-  it('reports a later successful routing batch without double-counting migration', async () => {
-    const plan = maintenancePlan('memory', [
-      { content: `Project detail ${'a'.repeat(400)}`, importance: 'normal' },
-      { content: `Project history ${'b'.repeat(400)}`, importance: 'normal' },
-      { content: `Release gate ${'c'.repeat(400)}`, importance: 'critical' },
-    ])
-    const host = subagents({
-      summary: 'Route the release gate to release memory.',
-      action: 'planned',
-      routes: [{ sourceIndexes: [3], memoryBodyId: 'release' }],
-    })
-    host.start.mockResolvedValueOnce({
-      id: 'failed-run-1',
-      result: Promise.resolve({ output: [], structured: undefined, stopReason: 'max-tokens' }),
-      dispose: vi.fn(async () => {}),
-    })
-    const runtime = {
-      mutate: vi.fn().mockRejectedValueOnce(capacityError('memory', plan.used, plan.projected, plan.limit)),
-      planMaintenance: vi.fn(async () => plan),
-      compactAndMutate: vi.fn(async () => ({
-        success: true,
-        target: 'memory',
-        added: plan.pending!.content,
-        usage: { used: 20, limit: 10_240 },
-      })),
-    } as unknown as RuntimeOperations
-    const memoryService = service()
-    addSecondWritableBody(memoryService)
-    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(runtime, memoryService) as never, toolRegistry().value)
-
-    await expect(coordinator.runtime(parent(), { action: 'add', target: 'memory', content: plan.pending!.content }, new AbortController().signal))
-      .resolves.toMatchObject({
-        maintenance: {
-          kind: 'mnemon-archive',
-          provider: 'spawn',
-          runId: 'child-run-1',
-          memoryBodyIds: ['project', 'release'],
-        },
-      })
-    expect(host.start).toHaveBeenCalledTimes(2)
-    expect(vi.mocked(memoryService.rememberMany).mock.calls.flatMap(([requests]) => requests.map(request => request.memoryBodyId)))
-      .toEqual(['project', 'project', 'release'])
-    expect(coordinator.snapshot()).toMatchObject({
-      migrations: 1,
-      failures: 1,
-      lastRunId: 'child-run-1',
-      lastOperation: 'migration',
-    })
-  })
-
-  it('accepts a skipped archive write only after exact Host recall verification', async () => {
-    const sourceEntry = { content: 'Use SQLite for local storage.', importance: 'normal' as const }
-    const plan = maintenancePlan('memory', [sourceEntry])
-    const host = subagents({
-      summary: 'Route existing SQLite fact.',
-      action: 'planned',
-      routes: [{ sourceIndexes: [1], memoryBodyId: 'project' }],
-    })
-    const runtime = {
-      mutate: vi.fn().mockRejectedValueOnce(capacityError('memory', plan.used, plan.projected, plan.limit)),
-      planMaintenance: vi.fn(async () => plan),
-      compactAndMutate: vi.fn(async () => ({ success: true, target: 'memory', added: plan.pending!.content, usage: { used: 20, limit: 10_240 } })),
-    } as unknown as RuntimeOperations
-    const memoryService = service()
-    vi.mocked(memoryService.rememberMany).mockResolvedValueOnce([{ action: 'skipped', memoryBodyId: 'project' }])
-    vi.mocked(memoryService.search).mockResolvedValueOnce({
-      query: sourceEntry.content,
-      mode: 'smart',
-      results: [{ id: 'sqlite-1', content: sourceEntry.content, memoryBodyId: 'project', memoryBodyName: 'Project' }],
-    } as never)
-    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(runtime, memoryService) as never, toolRegistry().value)
-
-    await expect(coordinator.runtime(parent(), { action: 'add', target: 'memory', content: plan.pending!.content }, new AbortController().signal))
-      .resolves.toMatchObject({ maintenance: { kind: 'mnemon-archive', memoryBodyIds: ['project'] } })
-    expect(runtime.compactAndMutate).toHaveBeenCalledWith(plan.revision, expect.any(Object), [sourceEntry], expect.any(Number), [{
-      source: {
-        layerId: 'runtime',
-        reference: `runtime:${plan.revision}:memory:1`,
-        digest: createHash('sha256').update(JSON.stringify(sourceEntry)).digest('hex'),
-      },
-      destination: {
-        layerId: 'memory-spaces',
-        reference: 'memory-space:project/item:sqlite-1',
-        digest: createHash('sha256').update(sourceEntry.content).digest('hex'),
-      },
-    }])
-  })
-
-  it('checks revision again before Provider writes and rejects asynchronous acceptance', async () => {
-    const plan = maintenancePlan('memory', [{ content: 'Use pnpm.', importance: 'normal' }])
-    const structured = {
-      summary: 'Route pnpm fact.',
-      action: 'planned',
-      routes: [{ sourceIndexes: [1], memoryBodyId: 'project' }],
-    }
-    const staleRuntime = {
-      mutate: vi.fn().mockRejectedValueOnce(capacityError('memory', plan.used, plan.projected, plan.limit)),
-      planMaintenance: vi.fn().mockResolvedValueOnce(plan).mockResolvedValueOnce({ ...plan, revision: 'concurrent-revision' }),
-      compactAndMutate: vi.fn(),
-    } as unknown as RuntimeOperations
-    const staleService = service()
-    await expect(new MnemonSubagentCoordinator(subagents(structured).value, runtimeSource(staleRuntime, staleService) as never, toolRegistry().value)
-      .runtime(parent(), { action: 'add', target: 'memory', content: plan.pending!.content }, new AbortController().signal))
-      .rejects.toThrow('no archive writes were attempted')
-    expect(staleService.rememberMany).not.toHaveBeenCalled()
-    expect(staleService.remember).not.toHaveBeenCalled()
-
-    const queuedRuntime = {
-      mutate: vi.fn().mockRejectedValueOnce(capacityError('memory', plan.used, plan.projected, plan.limit)),
-      planMaintenance: vi.fn(async () => plan),
-      compactAndMutate: vi.fn(),
-    } as unknown as RuntimeOperations
-    const queuedService = service()
-    vi.mocked(queuedService.rememberMany).mockResolvedValueOnce([{ action: 'queued', status: 'pending', taskId: 'task-slow', memoryBodyId: 'project' }])
-    await expect(new MnemonSubagentCoordinator(subagents(structured).value, runtimeSource(queuedRuntime, queuedService) as never, toolRegistry().value)
-      .runtime(parent(), { action: 'add', target: 'memory', content: plan.pending!.content }, new AbortController().signal))
-      .rejects.toThrow('did not commit synchronously')
-    expect(queuedRuntime.compactAndMutate).not.toHaveBeenCalled()
-  })
-
-  it('compacts USER.md locally with complete source coverage and never grants Mnemon tools', async () => {
-    const host = subagents({
-      summary: 'Merged two compatible profile preferences locally.',
-      action: 'compacted',
-      compactedEntries: [{
-        content: 'User prefers concise Chinese release notes with blockers first.',
-        importance: 'critical',
-        sourceIndexes: [1, 2],
-      }],
-    })
-    const plan = maintenancePlan('user', [
-      { content: 'User prefers concise {{language}} Chinese release notes.', importance: 'critical' },
-      { content: 'User wants blockers listed first in release notes.', importance: 'normal' },
-    ])
-    plan.revision = 'user-revision'
-    plan.pending = { content: 'User prefers direct answers.', importance: 'normal' }
-    const runtime = {
-      mutate: vi.fn().mockRejectedValueOnce(capacityError('user', plan.used, plan.projected, plan.limit)),
-      planMaintenance: vi.fn(async () => plan),
-      compactAndMutate: vi.fn(async () => ({ success: true, message: 'Entry added.', target: 'user', entryCount: 2, usage: { used: 180, limit: 4_096 }, added: plan.pending!.content })),
-    } as unknown as RuntimeOperations
-    const coordinator = createCoordinator(host.value, runtime)
-
-    await expect(coordinator.runtime(parent(), { action: 'add', target: 'user', content: 'User prefers direct answers.' }, new AbortController().signal)).resolves.toMatchObject({
-      added: 'User prefers direct answers.',
-      maintenance: { kind: 'local-compaction', memoryBodyIds: [] },
-    })
-    expect(host.start).toHaveBeenCalledWith('spawn', expect.objectContaining({
-      toolFilter: { allow: ['mnemon_subagent_result'] },
-      agentOptions: { maxTokens: 8_192 },
-      persona: expect.stringContaining('local USER.md compactor'),
-    }))
-    const compactionCall = (host.start.mock.calls[0] as unknown as [string, { prompt: Array<{ text: string }>; persona: string }])[1]
-    const compactionPrompt = compactionCall.prompt[0]!.text
-    expect(compactionPrompt).toContain('Run local USER.md compaction now')
-    expect(compactionPrompt).toContain('User prefers direct answers.')
-    expect(compactionPrompt).toContain('User prefers concise {{language}} Chinese release notes.')
-    expect(compactionPrompt).toContain('<runtime-memory-snapshot target="user">')
-    expect(compactionCall.persona).toContain('never send user preferences to Mnemon Memory Spaces')
-    expect(compactionCall.persona).toContain('every source number must appear exactly once')
-    expect(compactionCall.persona).not.toContain('{{language}}')
-    expect(compactionCall.persona).not.toContain('<runtime-memory-snapshot')
-    expect(runtime.compactAndMutate).toHaveBeenCalledWith(
-      'user-revision',
-      { action: 'add', target: 'user', content: 'User prefers direct answers.' },
-      [{ content: 'User prefers concise Chinese release notes with blockers first.', importance: 'critical' }],
-      expect.any(Number),
-      undefined,
-    )
-    expect(runtime.mutate).toHaveBeenCalledOnce()
-    expect(coordinator.snapshot()).toMatchObject({ compactions: 1, migrations: 0, lastOperation: 'compaction' })
-  })
-
-  it('rejects a USER.md compaction that omits any committed source entry', async () => {
-    const host = subagents({
-      summary: 'Incomplete candidate.',
-      action: 'compacted',
-      compactedEntries: [{ content: 'Only first preference.', importance: 'normal', sourceIndexes: [1] }],
-    })
-    const plan = maintenancePlan('user', [
-      { content: 'First preference.', importance: 'normal' },
-      { content: 'Second preference.', importance: 'normal' },
-    ])
-    plan.pending = { content: 'Pending preference.', importance: 'normal' }
-    const runtime = {
-      mutate: vi.fn().mockRejectedValueOnce(capacityError('user', plan.used, plan.projected, plan.limit)),
-      planMaintenance: vi.fn(async () => plan),
-      compactAndMutate: vi.fn(),
-    } as unknown as RuntimeOperations
-    const coordinator = createCoordinator(host.value, runtime)
-
-    await expect(coordinator.runtime(parent(), { action: 'add', target: 'user', content: 'Pending preference.' }, new AbortController().signal)).rejects.toThrow('omitted committed entries')
-    expect(runtime.compactAndMutate).not.toHaveBeenCalled()
-  })
-
   it('disposes failed delegated writes and reports the bounded provider error', async () => {
     const failedChild = {
       ...parent('subagent'),
@@ -2547,13 +1600,306 @@ describe('Mnemon memory subagent coordinator', () => {
     expect(coordinator.snapshot().failures).toBe(1)
   })
 
-  it('uses the rc.8 provider diagnostic for a failed remote child', async () => {
+  it('uses the provider diagnostic for a failed remote child', async () => {
     const host = subagents(undefined, 'error', ['spawn'], undefined, 'REMOTE_GATEWAY:  rejected   sk-secret123456')
     const coordinator = createCoordinator(host.value)
 
     await expect(coordinator.remember(parent(), { content: 'x' }, new AbortController().signal))
       .rejects.toThrow('stopped with error: REMOTE_GATEWAY: rejected [redacted]')
     expect(host.dispose).toHaveBeenCalledOnce()
+  })
+
+  it('compacts USER.md through a DSH 0.2.1 activation that reports only to Mnemon, composed in the child\'s own scope (#356)', async () => {
+    const registry = toolRegistry()
+    const composed = composableChild('child-run-1')
+    const host = activations({
+      summary: 'Merged two compatible profile preferences locally.',
+      action: 'compacted',
+      compactedEntries: [{ content: 'User prefers concise Chinese release notes with blockers first.', importance: 'critical', sourceIndexes: [1, 2] }],
+    }, 'completed', ['spawn'], spec => registry.publish(composed.child, spec.request.parent), () => registry.unpublish('child-run-1'))
+    const plan = maintenancePlan('user', [
+      { content: 'User prefers concise Chinese release notes.', importance: 'critical' },
+      { content: 'User wants blockers listed first in release notes.', importance: 'normal' },
+    ])
+    plan.pending = { content: 'User prefers direct answers.', importance: 'normal' }
+    const runtime = {
+      mutate: vi.fn().mockRejectedValueOnce(capacityError('user', plan.used, plan.projected, plan.limit)),
+      planMaintenance: vi.fn(async () => plan),
+      compactAndMutate: vi.fn(async () => ({ success: true, message: 'Entry added.', target: 'user', entryCount: 2, usage: { used: 180, limit: 4_096 }, added: plan.pending!.content })),
+    } as unknown as RuntimeOperations
+    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(runtime), registry.value)
+
+    await expect(coordinator.runtime(parent(), { action: 'add', target: 'user', content: 'User prefers direct answers.' }, new AbortController().signal)).resolves.toMatchObject({
+      added: 'User prefers direct answers.',
+      maintenance: { kind: 'local-compaction', runId: 'child-run-1', provider: 'spawn' },
+    })
+    expect(host.startActivation).toHaveBeenCalledOnce()
+    const spec = host.startActivation.mock.calls[0]![0]
+    expect(spec).toMatchObject({ provider: 'spawn', label: 'Consolidate local user profile', delivery: 'caller' })
+    const request = spec.request
+    expect(request).toMatchObject({ maxDepth: 1, agentOptions: { maxTokens: 8_192 } })
+    for (const key of ['toolFilter', 'persona', 'label', 'signal']) expect(request).not.toHaveProperty(key)
+    expect(composed.restrictions).toEqual([{ allow: ['mnemon_subagent_result'] }])
+    expect(composed.sections).toEqual([{ name: 'deployment:persona-prefix', order: 0, text: expect.stringContaining('local USER.md compactor') }])
+    expect(composed.sections[0]!.text).toMatch(/requestId `[^`]+`/u)
+    expect(host.dispose).toHaveBeenCalledOnce()
+    expect(coordinator.snapshot()).toMatchObject({ compactions: 1, failures: 0 })
+  })
+
+  it('reviews a checkpoint through a DSH 0.2.1 fork activation that carries both the review guard and its own composition (#356)', async () => {
+    const registry = toolRegistry()
+    const composed = composableChild('child-run-1')
+    const host = activations({ summary: 'No mutation needed.', action: 'skipped', memoryBodyIds: [] }, 'completed', ['spawn', 'fork'],
+      spec => registry.publish(composed.child, spec.request.parent), () => registry.unpublish('child-run-1'))
+    const runtime = runtimeSource()
+    runtime.config.idleReview.provider = 'fork'
+    const coordinator = new MnemonSubagentCoordinator(host.value, runtime, registry.value)
+
+    await expect(coordinator.review(parent(), new AbortController().signal)).resolves.toMatchObject({ delegated: true, provider: 'fork', action: 'skipped' })
+    expect(host.startActivation).toHaveBeenCalledWith(expect.objectContaining({ provider: 'fork', label: 'Mnemon idle checkpoint review', delivery: 'caller' }))
+    expect(host.startActivation.mock.calls[0]![0].request).not.toHaveProperty('toolFilter')
+    expect(composed.guard).toHaveBeenCalledOnce()
+    expect(composed.restrictions).toEqual([{ allow: expect.arrayContaining(['mnemon_document_search', 'mnemon_document_create', 'mnemon_subagent_result']) }])
+    expect(composed.sections).toHaveLength(1)
+    expect(host.dispose).toHaveBeenCalledOnce()
+    expect(coordinator.snapshot()).toMatchObject({ reviews: 1, failures: 0 })
+  })
+
+  it('starts no memory subagent through a DSH 0.2.1 provider that runs children elsewhere', async () => {
+    const host = activations({ summary: 'unused' })
+    vi.mocked(host.value.getProvider).mockImplementation(() => ({ capabilities: DSH_021_CAPABILITIES }) as never)
+    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(), toolRegistry().value)
+
+    await expect(coordinator.remember(parent(), { content: 'x' }, new AbortController().signal)).rejects.toThrow('requires a non-inheriting DSH subagent provider that limits depth and gives each child its own instructions and tools')
+    expect(host.startActivation).not.toHaveBeenCalled()
+  })
+
+  it('selects no provider on a DSH whose providers decline a persona and tool filter', async () => {
+    const host = activations({ summary: 'unused' })
+    vi.mocked(host.value.getProvider).mockImplementation(() => ({ capabilities: { outputSchema: true, depthLimit: true, toolFilter: false, persona: false } }) as never)
+    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(), toolRegistry().value)
+
+    await expect(coordinator.remember(parent(), { content: 'x' }, new AbortController().signal)).rejects.toThrow('requires a non-inheriting DSH subagent provider that limits depth and gives each child its own instructions and tools')
+    expect(host.startActivation).not.toHaveBeenCalled()
+  })
+
+  it('reports the bounded error of a failed activation child found in the Agent registry (#356)', async () => {
+    const registry = toolRegistry()
+    const failedChild = {
+      ...composableChild('child-run-1').child,
+      session: { header: { origin: 'subagent' as const }, ...sessionLog([{ type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'MODEL_ROUTE', message: 'provider rejected sk-secret123456' } } } }]) },
+    } as unknown as HostAgent
+    const host = activations(undefined, 'error', ['spawn'], spec => registry.publish(failedChild, spec.request.parent), () => registry.unpublish(failedChild.id))
+    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(), registry.value)
+
+    // The child has left the registry by the time its result settles; the detail comes from the child found at start.
+    await expect(coordinator.remember(parent(), { content: 'x' }, new AbortController().signal)).rejects.toThrow('stopped with error: MODEL_ROUTE: provider rejected [redacted]')
+    expect(host.dispose).toHaveBeenCalledOnce()
+    expect(coordinator.snapshot().failures).toBe(1)
+  })
+
+  it('uses an explicit skill model ahead of the fixed task model', async () => {
+    const host = subagents({ answer: 'done' }, 'completed', ['spawn'])
+    const resultTools = toolRegistry()
+    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(), resultTools.value, () => ({ provider: 'pinned-provider', model: 'pinned-model' }))
+    const route = { provider: 'chosen-provider', model: 'chosen-model' }
+    const schema = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'], additionalProperties: false }
+
+    await coordinator.skillTask(parent(), 'Skill draft', 'Write a draft', schema, 'Write skills.', new AbortController().signal, route)
+    expect(host.start).toHaveBeenCalledWith('spawn', expect.objectContaining({
+      agentOptions: { ...route, maxTokens: 16_384 },
+    }))
+  })
+
+  it('passes a draft-specific output budget without changing other skill work', async () => {
+    const host = subagents({ answer: 'done' })
+    const resultTools = toolRegistry()
+    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(), resultTools.value)
+    const route = { provider: 'chosen-provider', model: 'chosen-model' }
+    const schema = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'], additionalProperties: false }
+    await coordinator.skillTask(parent(), 'Skill draft', 'Write a draft', schema, 'Write skills.', new AbortController().signal, route, 49_152)
+    await coordinator.skillTask(parent(), 'Skill judge', 'Judge the result', schema, 'Judge skills.', new AbortController().signal)
+    expect(host.start.mock.calls.map(([, request]) => request?.agentOptions)).toEqual([
+      { ...route, maxTokens: 49_152 }, { maxTokens: 16_384 },
+    ])
+  })
+
+  it('reports truncation with its actual budget before parsing an incomplete skill result', async () => {
+    const host = subagents({ incomplete: true }, 'max-tokens')
+    const resultTools = toolRegistry()
+    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(), resultTools.value)
+    const schema = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'], additionalProperties: false }
+    await expect(coordinator.skillTask(parent(), 'Skill draft', 'Write a draft', schema, 'Write skills.', new AbortController().signal, undefined, 32_768))
+      .rejects.toMatchObject({ stopReason: 'max-tokens', maxTokens: 32_768 })
+    expect(host.dispose).toHaveBeenCalledOnce()
+  })
+
+  it.each([false, true])('guards native text-only skill children against extra tools and sets read-only policies (batch=%s, #727)', async batch => {
+    const owner = parent()
+    const resultTools = toolRegistry()
+    const guards: Array<(execution: ToolExecution) => string | undefined> = []
+    const appended: Array<{ type: string; data: unknown }> = []
+    const restorePresentation = vi.fn()
+    let mode: 'ptc' | 'native' = 'ptc'
+    const presentAs = vi.fn((nextMode: 'native' | 'ptc') => {
+      mode = nextMode
+      return restorePresentation
+    })
+    const child = {
+      ...parent('subagent'),
+      id: 'child-run-1',
+      session: {
+        header: { origin: 'subagent' },
+        snapshotEvents: () => [],
+        eventAt: () => undefined,
+        surface: { nodes: [] },
+        append: (type: string, data: unknown) => { appended.push({ type, data }) },
+      },
+      ctx: {
+        get: (name: string) => name === 'sandboxPolicy'
+          ? { overrideOf: () => 'danger-full-access' }
+          : name === 'approval'
+            ? { overrideOf: () => 'ask' }
+            : name === 'agentPresets'
+              ? { composedPreset: () => 'deep-ptc' }
+              : undefined,
+        tools: {
+          ...(batch ? { setExecutor: () => {} } : {}),
+          presentAs,
+          get: (name: string) => name === 'run_code' && mode === 'ptc' ? { name } : undefined,
+          guard: (callback: (execution: ToolExecution) => string | undefined) => {
+            guards.push(callback)
+            return () => {}
+          },
+        },
+      },
+    } as unknown as HostAgent
+    let guardDuringRun: ((execution: ToolExecution) => string | undefined) | undefined
+    const host = subagents({ answer: 'done' }, 'completed', ['spawn'], child)
+    host.start.mockImplementationOnce(async () => {
+      resultTools.publish(child, owner)
+      guardDuringRun = guards[0]
+      return {
+        id: child.id,
+        localAgent: child,
+        result: Promise.resolve({ output: [], structured: { answer: 'done' }, stopReason: 'completed' }),
+        dispose: host.dispose,
+      }
+    })
+    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(), resultTools.value)
+    const schema = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'], additionalProperties: false }
+
+    await expect(coordinator.skillTask(owner, 'Skill draft', 'Write a draft', schema, 'Write skills.', new AbortController().signal))
+      .resolves.toMatchObject({ structured: { answer: 'done' } })
+
+    expect(presentAs).toHaveBeenCalledWith('native')
+    expect(restorePresentation).toHaveBeenCalledOnce()
+    expect(appended).toEqual([
+      { type: 'sandbox/mode', data: { mode: 'read-only', source: 'delegation' } },
+      { type: 'approval/policy', data: { policy: 'never', source: 'delegation' } },
+    ])
+    expect(guardDuringRun).toBeDefined()
+    expect(guardDuringRun!({ name: 'mnemon_subagent_result', agent: child, signal: new AbortController().signal })).toBeUndefined()
+    expect(guardDuringRun!({ name: 'run_code', agent: child, signal: new AbortController().signal })).toContain('cannot execute "run_code"')
+    expect(guardDuringRun!({ name: 'write_file', agent: child, signal: new AbortController().signal })).toContain('cannot execute "write_file"')
+  })
+
+  it('denies run_code on preset-free batch-executor skill children and confines preset-bound answer children to read-only (#727)', async () => {
+    const owner = parent()
+    const resultTools = toolRegistry()
+    const makeBatchChild = (id: string, composedPreset: string | undefined) => {
+      const guards: Array<(execution: ToolExecution) => string | undefined> = []
+      const appended: Array<{ type: string; data: unknown }> = []
+      const child = {
+        ...parent('subagent'),
+        id,
+        session: {
+          header: { origin: 'subagent' },
+          snapshotEvents: () => [],
+          eventAt: () => undefined,
+          surface: { nodes: [] },
+          append: (type: string, data: unknown) => { appended.push({ type, data }) },
+        },
+        ctx: {
+          get: (name: string) => name === 'agentPresets'
+            ? { composedPreset: () => composedPreset }
+            : name === 'sandboxPolicy'
+              ? { overrideOf: () => 'danger-full-access' }
+              : undefined,
+          tools: {
+            setExecutor: () => {},
+            guard: (callback: (execution: ToolExecution) => string | undefined) => {
+              guards.push(callback)
+              return () => {}
+            },
+          },
+        },
+      } as unknown as HostAgent
+      return { child, guards, appended }
+    }
+
+    const presetFree = makeBatchChild('skill-child', undefined)
+    const presetBound = makeBatchChild('answer-child', 'deep-ptc')
+    const host = subagents({}, 'completed', ['spawn'])
+    host.start
+      .mockImplementationOnce(async () => {
+        resultTools.publish(presetFree.child, owner)
+        return { id: presetFree.child.id, localAgent: presetFree.child, result: Promise.resolve({ output: [], structured: { ok: true }, stopReason: 'completed' }), dispose: host.dispose }
+      })
+      .mockImplementationOnce(async () => {
+        resultTools.publish(presetBound.child, owner)
+        return { id: presetBound.child.id, localAgent: presetBound.child, result: Promise.resolve({ output: [], structured: { answer: 'SQLite', citations: [] }, stopReason: 'completed' }), dispose: host.dispose }
+      })
+    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(), resultTools.value)
+    const schema = { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false }
+
+    await coordinator.skillTask(owner, 'Skill draft', 'Write a draft', schema, 'Write skills.', new AbortController().signal)
+    await coordinator.answer(owner, 'Which database?', [], new AbortController().signal)
+
+    expect(presetFree.guards[0]!({ name: 'run_code', agent: presetFree.child, signal: new AbortController().signal })).toContain('cannot execute "run_code"')
+    expect(presetFree.guards[0]!({ name: 'mnemon_subagent_result', agent: presetFree.child, signal: new AbortController().signal })).toBeUndefined()
+    expect(presetFree.appended).toContainEqual({ type: 'sandbox/mode', data: { mode: 'read-only', source: 'delegation' } })
+
+    expect(presetBound.guards[0]!({ name: 'run_code', agent: presetBound.child, signal: new AbortController().signal })).toBeUndefined()
+    expect(presetBound.guards[0]!({ name: 'write_file', agent: presetBound.child, signal: new AbortController().signal })).toContain('cannot execute "write_file"')
+    expect(presetBound.appended).toContainEqual({ type: 'sandbox/mode', data: { mode: 'read-only', source: 'delegation' } })
+  })
+
+  it('rejects foreign own-scope tools in delegated write children while preserving spaceWriteGuard (#727)', async () => {
+    const owner = parent()
+    const resultTools = toolRegistry()
+    const guards: Array<(execution: ToolExecution) => string | undefined> = []
+    const child = {
+      ...parent('subagent'),
+      id: 'write-child',
+      ctx: {
+        tools: {
+          guard: (callback: (execution: ToolExecution) => string | undefined) => {
+            guards.push(callback)
+            return () => {}
+          },
+        },
+      },
+    } as unknown as HostAgent
+    const host = subagents({ action: 'skipped', summary: 'No write needed.', memoryBodyIds: [], documentIds: [] }, 'completed', ['spawn'], child)
+    host.start.mockImplementationOnce(async () => {
+      resultTools.publish(child, owner)
+      return {
+        id: child.id,
+        localAgent: child,
+        result: Promise.resolve({ output: [], structured: { action: 'skipped', summary: 'No write needed.', memoryBodyIds: [], documentIds: [] }, stopReason: 'completed' }),
+        dispose: host.dispose,
+      }
+    })
+    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(), resultTools.value)
+
+    await coordinator.remember(owner, { content: 'Keep release checklists durable.' }, new AbortController().signal)
+
+    expect(guards).toHaveLength(1)
+    expect(guards[0]!({ name: 'write_file', agent: child, signal: new AbortController().signal })).toContain('cannot execute "write_file"')
+    expect(guards[0]!({ name: 'mnemon_memory_body_merge', agent: child, signal: new AbortController().signal })).toContain('never merges Memory Spaces')
+    expect(guards[0]!({ name: 'mnemon_remember', arguments: { memoryBodyId: 'project', content: 'x' }, agent: child, signal: new AbortController().signal })).toBeUndefined()
+    expect(guards[0]!({ name: 'run_code', agent: child, signal: new AbortController().signal })).toBeUndefined()
   })
 
   it('pins a fixed task Agent model onto the bounded idle review delegation', async () => {
@@ -2568,7 +1914,7 @@ describe('Mnemon memory subagent coordinator', () => {
     })
     expect(host.start).toHaveBeenCalledWith('spawn', expect.objectContaining({
       toolFilter: { allow: expect.arrayContaining(['mnemon_document_search', 'mnemon_runtime_memory', 'mnemon_document_create']) },
-      agentOptions: { provider: 'pinned-provider', model: 'pinned-model', maxTokens: 4096 },
+      agentOptions: { provider: 'pinned-provider', model: 'pinned-model', maxTokens: 16384 },
     }))
   })
 
@@ -2582,7 +1928,22 @@ describe('Mnemon memory subagent coordinator', () => {
       provider: 'spawn',
     })
     const reviewCall = (host.start.mock.calls[0] as unknown as [string, { agentOptions?: unknown }])[1]
-    expect(reviewCall.agentOptions).toEqual({ maxTokens: 4096 })
+    expect(reviewCall.agentOptions).toEqual({ maxTokens: 16384 })
+  })
+
+  it('uses the configured idle-review maxTokens for the review child (regression: max-tokens stop)', async () => {
+    const host = subagents({ summary: 'No mutation needed.', action: 'skipped', memoryBodyIds: [] }, 'completed', ['spawn', 'fork'])
+    const resultTools = toolRegistry()
+    const runtime = runtimeSource()
+    runtime.config.idleReview.maxTokens = 24_576
+    const coordinator = new MnemonSubagentCoordinator(resultTools.withReviewPublication(host.value), runtime, resultTools.value)
+
+    await expect(coordinator.review(parent(), new AbortController().signal)).resolves.toMatchObject({
+      delegated: true,
+      provider: 'spawn',
+    })
+    const reviewCall = (host.start.mock.calls[0] as unknown as [string, { agentOptions?: unknown }])[1]
+    expect(reviewCall.agentOptions).toEqual({ maxTokens: 24_576 })
   })
 
   it('merges a fixed task Agent model with the configured Runtime maintenance maxTokens', async () => {
@@ -2615,69 +1976,747 @@ describe('Mnemon memory subagent coordinator', () => {
       agentOptions: { provider: 'pinned-provider', model: 'pinned-model', maxTokens: 32_768 },
     }))
   })
+
+  it('surfaces the redacted last failed tool detail when a delegated child completes without recording its result (#733)', async () => {
+    const resultTools = toolRegistry()
+    const host = observedSubagents(child => {
+      resultTools.emit('tools/result', {
+        name: 'run_code', arguments: {}, agent: child, signal: new AbortController().signal,
+      }, {
+        isError: true,
+        error: {
+          message: 'Local sandbox unavailable for mode "workspace-write" with Bearer tok_secret123',
+          info: { code: 'SANDBOX_UNAVAILABLE' },
+        },
+      })
+    })
+    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(), resultTools.value)
+
+    const error = await coordinator.write(parent(), 'create-memory-body', {
+      name: 'Project decisions',
+      description: 'Durable architecture notes.',
+    }, new AbortController().signal).then(() => undefined, caught => caught)
+
+    expect(error).toBeInstanceOf(Error)
+    if (!(error instanceof Error)) throw new Error('expected write to reject')
+    expect(error.message).toBe(
+      'memory subagent completed without recording its result (last tool error in run_code: SANDBOX_UNAVAILABLE: Local sandbox unavailable for mode "workspace-write" with Bearer [redacted])',
+    )
+    expect(error.message).not.toContain('tok_secret123')
+  })
+
+  it('surfaces failed mnemon_subagent_result errors and ignores unrelated agent tool errors (#733)', async () => {
+    const resultTools = toolRegistry()
+    const failedResultHost = observedSubagents(child => {
+      resultTools.emit('tools/result', {
+        name: 'mnemon_subagent_result', arguments: {}, agent: child, signal: new AbortController().signal,
+      }, {
+        isError: true,
+        content: [{ type: 'text', text: 'Error: Invalid schema for sk-secret123456' }],
+      })
+      resultTools.emit('tools/result', {
+        name: 'invalid tool name with user text', arguments: {}, agent: child, signal: new AbortController().signal,
+      }, { isError: true, error: { message: 'Unknown tool quoted user text', info: { code: 'UNKNOWN_TOOL' } } })
+    })
+    const failedResultCoordinator = new MnemonSubagentCoordinator(failedResultHost.value, runtimeSource(), resultTools.value)
+
+    await expect(failedResultCoordinator.remember(parent(), { content: 'Use SQLite.' }, new AbortController().signal))
+      .rejects.toThrow('memory subagent completed without recording its result (last tool error in mnemon_subagent_result: Invalid schema for [redacted])')
+
+    const isolatedTools = toolRegistry()
+    const otherChild = { ...parent('subagent'), id: 'other-child-run' } as HostAgent
+    const unrelatedHost = observedSubagents(() => {
+      isolatedTools.emit('tools/result', {
+        name: 'run_code', arguments: {}, agent: otherChild, signal: new AbortController().signal,
+      }, { isError: true, error: { message: 'other child error', info: { code: 'CODE_RUN_FAILED' } } })
+      isolatedTools.emit('tools/result', {
+        name: 'run_code', arguments: {}, agent: parent(), signal: new AbortController().signal,
+      }, { isError: true, error: { message: 'parent error', info: { code: 'CODE_RUN_FAILED' } } })
+    })
+    const isolatedCoordinator = new MnemonSubagentCoordinator(unrelatedHost.value, runtimeSource(), isolatedTools.value)
+
+    const error = await isolatedCoordinator.remember(parent(), { content: 'Use SQLite.' }, new AbortController().signal)
+      .then(() => undefined, caught => caught)
+    expect(error).toBeInstanceOf(Error)
+    if (!(error instanceof Error)) throw new Error('expected remember to reject')
+    expect(error.message).toBe('memory subagent completed without recording its result')
+  })
+
+  it('surfaces failed tool details and redacts stopped diagnostics for standalone idle reviews (#733)', async () => {
+    const resultTools = toolRegistry()
+    const runtime = runtimeSource()
+    runtime.config.idleReview.silent = true
+    const host = subagents(undefined, 'completed', ['spawn'])
+    const coordinator = new MnemonSubagentCoordinator(host.value, runtime, resultTools.value)
+
+    coordinator.setIsolatedReviewRunner(async request => {
+      const reviewer = { ...parent(), id: request.sessionId } as HostAgent
+      resultTools.emit('tools/result', {
+        name: 'run_code', arguments: {}, agent: reviewer, signal: request.signal,
+      }, {
+        isError: true,
+        error: { message: 'Local sandbox unavailable', info: { code: 'SANDBOX_UNAVAILABLE' } },
+      })
+      return { stopReason: 'completed' }
+    })
+
+    await expect(coordinator.review(parent(), new AbortController().signal, () => {}))
+      .rejects.toThrow('memory subagent completed without recording its result (last tool error in run_code: SANDBOX_UNAVAILABLE: Local sandbox unavailable)')
+
+    coordinator.setIsolatedReviewRunner(async () => ({
+      stopReason: 'error',
+      detail: 'Gateway rejected Authorization: Bearer secret_abc123 and sk-secret123456',
+    }))
+
+    const error = await coordinator.review(parent(), new AbortController().signal, () => {}).then(() => undefined, caught => caught)
+    expect(error).toBeInstanceOf(Error)
+    if (!(error instanceof Error)) throw new Error('expected review to reject')
+    expect(error.message).toBe('memory subagent stopped with error: Gateway rejected Authorization: Bearer [redacted] and [redacted]')
+    expect(error.message).not.toContain('secret_abc123')
+    expect(error.message).not.toContain('sk-secret123456')
+  })
 })
 
-describe('Mnemon root/child tool split', () => {
-  it('routes root and child reads and Runtime writes through the shared coordinator', async () => {
-    const f = await compositionFixture()
-    releases.push(f.dispose)
-    const registered: ToolDefinition[] = []
-    const root = parent()
-    root.session.header!.cwd = f.workspace
-    const child = parent('subagent')
-    child.session.header!.cwd = f.workspace
-    child.session.header!.parentSession = 'root'
-    const scope = agentScope(root, f.config)
-    const dispatch = await f.graph.composableTurns.beginTurn('root:tools', scope, 'test')
-    f.graph.composableTurns.pinTurn('child:tools', agentScope(child, f.config), dispatch.view.id)
-    const coordinator = { recall: vi.fn(async () => ({ results: [] })), related: vi.fn(async () => ({ results: [] })), runtime: vi.fn() } as unknown as MnemonSubagentCoordinator
-    registerTools({ tools: { register: (tool: ToolDefinition) => { registered.push(tool) } } } as unknown as HostContextShape, f.live, coordinator)
+/**
+ * What one delegated child reads, as SHA-256 hashes: its persona, the completion protocol after it,
+ * which names its result schema, with the run's requestId left out, and its task.
+ */
+function childText(call: unknown[]) {
+  const request = call[1] as HostSubagentStartRequest
+  const persona = request.persona ?? ''
+  const protocol = persona.indexOf('\n\nCompletion protocol: ')
+  const requestId = /requestId `([^`]+)`/u.exec(persona)?.[1] ?? ''
+  const sha256 = (value: string) => createHash('sha256').update(value).digest('hex')
+  return {
+    label: request.label,
+    persona: sha256(persona.slice(0, protocol)),
+    completion: sha256(persona.slice(protocol).replaceAll(requestId, '<requestId>')),
+    task: sha256(request.prompt[0]!.text),
+  }
+}
+
+describe('What delegated children read', () => {
+  it('gives every kind of delegated child the persona, result schema and task it has always read', async () => {
     const signal = new AbortController().signal
-    const hot = registered.find(tool => tool.name === 'mnemon_runtime_memory')!
-    await hot.execute({ action: 'add', target: 'user', content: 'Concise' } as never, { agent: root, signal })
-    expect(coordinator.runtime).toHaveBeenCalledWith(root, { action: 'add', target: 'user', content: 'Concise' }, signal)
-    await hot.execute({ action: 'add', target: 'memory', content: 'Child fact' } as never, { agent: child, signal })
-    expect(coordinator.runtime).toHaveBeenCalledWith(child, { action: 'add', target: 'memory', content: 'Child fact' }, signal)
-    const recall = registered.find(tool => tool.name === 'mnemon_recall')!
-    await recall.execute({ query: 'root query' } as never, { agent: root, signal })
-    await recall.execute({ query: 'child query', memoryBodyIds: ['project'] } as never, { agent: child, signal })
-    expect(coordinator.recall).toHaveBeenNthCalledWith(1, root, { query: 'root query' }, signal, { requirePinnedView: true })
-    expect(coordinator.recall).toHaveBeenNthCalledWith(2, child, { query: 'child query', memoryBodyIds: ['project'] }, signal, { requirePinnedView: true })
-    await registered.find(tool => tool.name === 'mnemon_related')!.execute({ id: 'm1', depth: 2, memoryBodyId: 'project' } as never, { agent: child, signal })
-    expect(coordinator.related).toHaveBeenCalledWith(child, 'm1', 'project', signal, { depth: 2, requirePinnedView: true })
-    expect(registered.some(tool => tool.name === 'mnemon_memory_zoom')).toBe(false)
-    expect(JSON.stringify(recall.parameters)).not.toMatch(/viewId|viewNodeId|viewCapability/u)
-    expect(registered.find(tool => tool.name === 'mnemon_memory_bodies')!.description).toContain('Never call it to route Recall')
-    f.graph.composableTurns.endTurn('root:tools')
+    const read: Record<string, Array<ReturnType<typeof childText>>> = {}
+
+    const writes: Array<[string, string, unknown]> = [
+      ['remember', 'remember', { content: 'The release train leaves on Thursdays.', category: 'decision', importance: 4, tags: ['release', 'schedule'], entities: ['DSH'], source: 'agent',
+        metadata: { ticket: 'REL-12', reviewed: true } }],
+      ['remember in a named space', 'remember', { content: 'The release train leaves on Thursdays.', memoryBodyId: 'project' }],
+      ['supervised writeback', 'supervised-writeback', { content: 'I prefer short status updates.\nBlockers first.' }],
+      ['link', 'link', { sourceId: 'm1', targetId: 'm2', type: 'causal', weight: 0.8, reason: 'The red gate caused the rollback.', memoryBodyId: 'project' }],
+      ['forget', 'forget', { id: 'm1', memoryBodyId: 'project' }],
+      ['create a space', 'create-memory-body', { name: 'Release', description: 'Release gates and rollbacks.', providerId: 'mnemon-native', reason: 'Local exact memory.', confidence: 'high' }],
+      ['update a space', 'update-memory-body', { memoryBodyId: 'project', description: 'Project decisions and their reasons.', active: true }],
+      ['merge spaces', 'merge-memory-bodies', { targetMemoryBodyId: 'project', sourceMemoryBodyIds: ['release'], deactivateSources: true }],
+    ]
+    for (const [name, operation, request] of writes) {
+      const host = subagents({ summary: 'Saved.', action: 'stored', memoryBodyIds: ['project'] })
+      await createCoordinator(host.value).write(parent(), operation, request, signal)
+      read[name] = host.start.mock.calls.map(childText)
+    }
+
+    const answering = subagents({ answer: 'SQLite.', citations: ['project/m1'] })
+    await createCoordinator(answering.value).answer(parent(), 'Which database do we use?', [
+      { id: 'm1', content: 'The project uses SQLite.\nMigrations run on boot.', memoryBodyId: 'project', memoryBodyName: 'Project', category: 'decision' },
+      { id: 'm2', content: 'Backups run nightly.', memoryBodyId: 'project' },
+    ], signal)
+    read.answer = answering.start.mock.calls.map(childText)
+
+    const placing = subagents({ providerId: 'mnemon-native', reason: 'Local exact memory fits.', confidence: 'high' })
+    await createCoordinator(placing.value).placeProvider(parent(), { name: 'Release', description: 'Release gates and rollbacks.' }, {
+      prompt: 'Keep team knowledge local.', appliedRules: [], selectorBrief: 'Choose an eligible local or shared store.',
+      candidates: [{
+        id: 'mnemon-native', label: 'Mnemon Native', kind: 'local', configured: true, summary: 'Local exact memory.',
+        capabilities: { search: true, browse: true, graph: true, entities: true, related: true, remember: true, link: true, forget: true, writeMode: 'exact', deletionMode: 'soft' },
+      }, {
+        id: 'work-account', label: 'Work Vector Store', kind: 'remote', configured: true, summary: 'Shared extracting memory.',
+        capabilities: { search: true, browse: true, graph: false, entities: false, related: false, remember: true, link: false, forget: false, writeMode: 'async-extracting', deletionMode: 'hard' },
+      }],
+    }, signal)
+    read.placement = placing.start.mock.calls.map(childText)
+
+    const curating = subagents({ summary: 'Updated two scopes.', updates: [
+      { memoryBodyId: 'product', title: 'Product decisions', description: 'Stable product scope and trade-offs, recalled when planning.' },
+      { memoryBodyId: 'release', title: 'Release gates', description: 'Release gates and rollback notes, recalled before shipping.' },
+    ] })
+    await createCoordinator(curating.value).maintainMetadata(parent(), ['product', 'release'], signal)
+    read['metadata maintenance'] = curating.start.mock.calls.map(childText)
+
+    for (const provider of ['spawn', 'fork'] as const) {
+      for (const runtimeMemory of [true, false]) {
+        const reviewing = subagents({ summary: 'Nothing to keep.', action: 'skipped', memoryBodyIds: [] }, 'completed', ['spawn', 'fork'])
+        const runtime = runtimeSource()
+        Object.assign(runtime.config.idleReview, { provider, runtimeMemory })
+        await createCoordinator(reviewing.value, runtime).review(parent(), signal)
+        read[`review through ${provider}${runtimeMemory ? '' : ' without runtime memory'}`] = reviewing.start.mock.calls.map(childText)
+      }
+    }
+
+    // Four entries make two routing batches; the second is longer than a routing excerpt keeps.
+    const plan = maintenancePlan('memory', [
+      { content: `Release checks require a canary. ${'Watch the canary for an hour. '.repeat(10)}`, importance: 'critical' },
+      { content: `Rollback notes: ${'roll back on a red gate. '.repeat(30)}`, importance: 'normal' },
+      { content: `The project uses pnpm. ${'Pin the lockfile. '.repeat(18)}`, importance: 'normal' },
+      { content: `Deploys go through staging. ${'Stage before production. '.repeat(12)}`, importance: 'normal' },
+    ])
+    plan.entries[3]!.branches = ['release/1.2', 'release/1.3']
+    const routing = subagents(undefined)
+    routing.start.mockImplementation(async (_provider, request) => {
+      const indexes = /Allowed source indexes for this batch: ([\d, ]+)\./u.exec(request!.prompt[0]!.text)![1]!.split(', ').map(Number)
+      const structured = { summary: 'Routed the batch.', action: 'planned', routes: [{ sourceIndexes: indexes, memoryBodyId: 'release' }] }
+      return { id: 'child-run-1', result: Promise.resolve({ output: [], structured, stopReason: 'completed' }), dispose: routing.dispose }
+    })
+    const archiveRuntime = {
+      mutate: vi.fn().mockRejectedValueOnce(capacityError('memory', plan.used, plan.projected, plan.limit)),
+      planMaintenance: vi.fn(async () => plan),
+      compactAndMutate: vi.fn(async () => ({ success: true, target: 'memory', added: plan.pending!.content, usage: { used: 30, limit: plan.limit } })),
+    } as unknown as RuntimeOperations
+    const archiveSpaces = service()
+    addSecondWritableBody(archiveSpaces)
+    await new MnemonSubagentCoordinator(routing.value, runtimeSource(archiveRuntime, archiveSpaces), toolRegistry().value)
+      .runtime(parent(), { action: 'add', target: 'memory', content: plan.pending!.content }, signal)
+    read['MEMORY.md archive routing'] = routing.start.mock.calls.map(childText)
+
+    const compacting = subagents({ summary: 'Merged two preferences.', action: 'compacted', compactedEntries: [
+      { content: 'User prefers concise Chinese release notes with blockers first.', importance: 'critical', sourceIndexes: [1, 2] },
+    ] })
+    const profile = maintenancePlan('user', [
+      { content: 'User prefers concise Chinese release notes.', importance: 'critical' },
+      { content: 'User wants blockers listed first in release notes.', importance: 'normal' },
+    ])
+    const profileRuntime = {
+      mutate: vi.fn().mockRejectedValueOnce(capacityError('user', profile.used, profile.projected, profile.limit)),
+      planMaintenance: vi.fn(async () => profile),
+      compactAndMutate: vi.fn(async () => ({ success: true, target: 'user', added: profile.pending!.content, usage: { used: 180, limit: profile.limit } })),
+    } as unknown as RuntimeOperations
+    await createCoordinator(compacting.value, profileRuntime).runtime(parent(), { action: 'add', target: 'user', content: profile.pending!.content }, signal)
+    read['USER.md compaction'] = compacting.start.mock.calls.map(childText)
+
+    const content = 'Canary before production.\nKeep the exact original.'
+    const document = {
+      id: 'release-design', title: 'Release design', description: 'Release gates and rollbacks', status: 'active', revision: 2,
+      filename: 'release-design-0a1b2c3d.md', relativePath: '.mnemon/documents/active/release-design-0a1b2c3d.md', sourcePaths: ['docs/release.md', 'docs/rollback.md'],
+      content, contentHash: createHash('sha256').update(content).digest('hex'),
+    } as unknown as DocumentView
+    const controller = {
+      forGeneration() { return this },
+      read: vi.fn(async () => document),
+      mutate: vi.fn(async () => ({ action: 'archived', document: { ...document, status: 'archived' } })),
+    } as unknown as SourceSession
+    const archiving = subagents({ summary: 'Release design: release gates and rollbacks.', action: 'planned', memoryBodyId: 'project' })
+    const indexSpaces = service()
+    vi.mocked(indexSpaces.search).mockResolvedValue({ query: '', mode: 'keyword', results: [] })
+    await new MnemonSubagentCoordinator(archiving.value, runtimeSource(undefined, indexSpaces, controller), toolRegistry().value).archiveDocument(parent(), document.id, signal)
+    read['document archive'] = archiving.start.mock.calls.map(childText)
+
+    // Reconciliation runs as a maintenance task, through the task runner, over evidence it reads from the graph.
+    const reconciling = subagents({ title: 'Memory is coherent', summary: 'Nothing to change.', action: 'none', operations: [] })
+    const local = (content: string, overrides: object = {}) => ({ content, target: 'memory', importance: 'normal', created_at: '2026-08-14T12:00:00.000Z', updated_at: '2026-08-14T12:00:00.000Z', ...overrides })
+    const usage = (target: 'memory' | 'user') => ({ target, used: 120, limit: 1_024, entryCount: 1, markdownPath: `/fixture/${target}.md` })
+    const desktop = { id: 'machine-b', label: 'desktop', createdAt: '2026-08-14T12:00:00.000Z' }
+    const reconcileGraph = {
+      directory: '/fixture',
+      packs: { identity: () => ({ id: 'machine-a', label: 'laptop', createdAt: '2026-08-14T12:00:00.000Z' }) },
+      memoryComposition: { acquire: () => ({ generation: {}, release: () => {} }) },
+      source: (type: string) => ({ forGeneration: () => ({ read: async () => type === 'runtime'
+        ? { entries: [
+          local('Release notes go out on Thursdays.'),
+          local('Release notes ship every Thursday.', { origin: { machine: 'machine-b', label: 'desktop' } }),
+          local('Pin the lockfile.\nNever float it.', { importance: 'critical', branches: ['main', 'release'] }),
+          local('Prefers short answers.', { target: 'user' }),
+        ], targets: { memory: usage('memory'), user: usage('user') } }
+        : { activeBytes: 400, limitBytes: 1_024, documents: [
+          { id: 'release-design', title: 'Release design', status: 'active', sizeBytes: 400, description: 'Release gates\nand rollbacks' },
+          { id: 'old-design', title: 'Old design', status: 'archived', sizeBytes: 100, description: '' },
+        ] } }) }),
+      sync: { readRemoteForEvidence: async () => ({
+        remoteOnly: [{ target: 'memory', importance: 'normal', content: 'Canary first.', origin: { machine: 'machine-b', label: 'desktop' } }],
+        conflicts: [{ target: 'memory', similarity: 0.8,
+          local: { target: 'memory', importance: 'normal', content: 'Deploy on Fridays.' }, remote: { target: 'memory', importance: 'normal', content: 'Never deploy on Fridays.' } }],
+        truncated: false, remoteTombstones: [{ target: 'user', contentHash: 'removed-entry', deletedAt: '2026-08-15T12:00:00.000Z' }],
+        branch: 'mnemon/sync', remote: { machine: desktop },
+      }) },
+      reviews: { list: () => [{ status: 'pending', opinions: [{ author: 'user', text: 'Keep the Thursday rule.', createdAt: '2026-08-16T12:00:00.000Z' }] }], create: vi.fn() },
+    } as unknown as MnemonRuntimeGraph
+    const maintenanceTask: RuntimeMaintenanceTaskRunner = (_scope, _signal, operation) => operation(parent())
+    await new MnemonSubagentCoordinator(reconciling.value, runtimeSource(), toolRegistry().value, undefined, undefined, maintenanceTask)
+      .reconcile(reconcileGraph, { storage: 'global' }, signal, { guidance: 'Merge the two Thursday rules.' })
+    read.reconcile = reconciling.start.mock.calls.map(childText)
+
+    expect(read).toEqual({
+      remember: [
+        { label: 'Mnemon remember', persona: 'c2ef08b302b643b680f1e7d7e953981027d0e780d15ec931282a20fc4e20eeb6',
+          completion: '987bc84a080d1b0e6b5a65511c1ffe2ecade477576daf679bca04fc53d1b4a47', task: '1751ae61c39e985c6bd27da78fae45834a688eb7c33325675c7d92417ed341a4' },
+      ],
+      'remember in a named space': [
+        { label: 'Mnemon remember', persona: 'c2ef08b302b643b680f1e7d7e953981027d0e780d15ec931282a20fc4e20eeb6',
+          completion: '987bc84a080d1b0e6b5a65511c1ffe2ecade477576daf679bca04fc53d1b4a47', task: 'fbe048318b4e53edd70fc79bd7a5ebc2c63e8f74d70bef18d9e731bcaec64076' },
+      ],
+      'supervised writeback': [
+        { label: 'Mnemon supervised-writeback', persona: '052eed66fc4e7743491fdba64bf4e2ed894bf9d3265070769cb8c3e1d44f2ebf',
+          completion: '987bc84a080d1b0e6b5a65511c1ffe2ecade477576daf679bca04fc53d1b4a47', task: '973f143b101ae2ad3926f6a808be6419020fed3644c5cb7e60dc681ca02fdae3' },
+      ],
+      link: [
+        { label: 'Mnemon link', persona: '382f5a3272f33fc0a8d9899160f7c329d92f98b9132b5cc7ff66deb4e8761dbc',
+          completion: '987bc84a080d1b0e6b5a65511c1ffe2ecade477576daf679bca04fc53d1b4a47', task: 'd5938f682627e3d836a12325e815b17cfe7d3343e782bb490c188fa88b518e9f' },
+      ],
+      forget: [
+        { label: 'Mnemon forget', persona: '382f5a3272f33fc0a8d9899160f7c329d92f98b9132b5cc7ff66deb4e8761dbc',
+          completion: '987bc84a080d1b0e6b5a65511c1ffe2ecade477576daf679bca04fc53d1b4a47', task: '3274d890fed46556e1f6fcdc0eeba4d1b29b0e71a65113e3ee57ec8fd1ae0b57' },
+      ],
+      'create a space': [
+        { label: 'Mnemon create-memory-body', persona: '382f5a3272f33fc0a8d9899160f7c329d92f98b9132b5cc7ff66deb4e8761dbc',
+          completion: '987bc84a080d1b0e6b5a65511c1ffe2ecade477576daf679bca04fc53d1b4a47', task: '96a0f34ffb8273c8fceb1c1109db7650db0fe4d217895a2929eeec599e753e8f' },
+      ],
+      'update a space': [
+        { label: 'Mnemon update-memory-body', persona: '382f5a3272f33fc0a8d9899160f7c329d92f98b9132b5cc7ff66deb4e8761dbc',
+          completion: '987bc84a080d1b0e6b5a65511c1ffe2ecade477576daf679bca04fc53d1b4a47', task: 'e076721d8b7495ae45dcb1887c804e8b9326cc94470bf4d452dce0ee7b882ee0' },
+      ],
+      'merge spaces': [
+        { label: 'Mnemon merge-memory-bodies', persona: '382f5a3272f33fc0a8d9899160f7c329d92f98b9132b5cc7ff66deb4e8761dbc',
+          completion: '987bc84a080d1b0e6b5a65511c1ffe2ecade477576daf679bca04fc53d1b4a47', task: '87044cdaa67c1cdda9bd633b5781f8e4eccdd5d933b7f3f2a371e331713fab54' },
+      ],
+      answer: [
+        { label: 'Memory evidence answer', persona: 'd0cfab8b646850fac2d9dc5d5ce1ca9ecd789b8d43654743910f7cbb715be475',
+          completion: 'cdc93ed34b705bcdc8b921ea02d5a0370845a2cf8f4f4dc9e05e4bff12138e8b', task: 'b0b8b50b6427d5f104ce0b615605dd415bda3fcf04a686ddef8ad7f10592b050' },
+      ],
+      placement: [
+        { label: 'Choose Memory Space provider', persona: 'd048f9a8b8de95e54b086cf3c3dc02132d35258df99145c0dd05167f967b8b24',
+          completion: '8329754502493296d524de3564d18c8363408b335a3631ddf9feef1e66dcb7f8', task: 'aa2554b0478b6197e39dea08a97815e20f5ba07bcff9a8efeeb93eb38de1ca2c' },
+      ],
+      'metadata maintenance': [
+        { label: 'Maintain Memory Space metadata', persona: '66baf435b42607d4b31856010c359e1b977fdbe17392f448b97781b49c917116',
+          completion: 'da579cc2e8e037142c48a612bb1f84e57da855a0701f4393fa6cc3c13eaf22ca', task: 'd3bc8fd4ade16995f03ec1256db7ed61b2e5949f037517d883d27bb3218783b8' },
+      ],
+      'review through spawn': [
+        { label: 'Mnemon idle checkpoint review', persona: '0557258a9e2fe882869bcdc5165c0bdade2020d811a292f8940e9703202c2fcd',
+          completion: '987bc84a080d1b0e6b5a65511c1ffe2ecade477576daf679bca04fc53d1b4a47', task: '970af4c615d54aecdb62770ba4e1548982ff945e8c44d1a3eee301e848c99715' },
+      ],
+      'review through spawn without runtime memory': [
+        { label: 'Mnemon idle checkpoint review', persona: '39ed4aaacc757ba9650c9fed5344ddc7ddebcfc40748be75cef2e2f048d8b744',
+          completion: '987bc84a080d1b0e6b5a65511c1ffe2ecade477576daf679bca04fc53d1b4a47', task: '970af4c615d54aecdb62770ba4e1548982ff945e8c44d1a3eee301e848c99715' },
+      ],
+      'review through fork': [
+        { label: 'Mnemon idle checkpoint review', persona: 'b5b2550f1c6a2930288dbd0d495daf54ea8dfb8e433b05b1c59fb198015a4ec7',
+          completion: '987bc84a080d1b0e6b5a65511c1ffe2ecade477576daf679bca04fc53d1b4a47', task: 'd9ea7e7313d5f106117fa055829b396755f497c0b2636f48eb3008eb0b0178f9' },
+      ],
+      'review through fork without runtime memory': [
+        { label: 'Mnemon idle checkpoint review', persona: '88b3f6472f3effce4156cbd94bd50aa38e1d031303eed3624689f5484998f1f2',
+          completion: '987bc84a080d1b0e6b5a65511c1ffe2ecade477576daf679bca04fc53d1b4a47', task: 'd9ea7e7313d5f106117fa055829b396755f497c0b2636f48eb3008eb0b0178f9' },
+      ],
+      'MEMORY.md archive routing': [
+        { label: 'Route runtime memory archive batch 1/2', persona: '4d53843ba45153bce9650aa3b15569e55b0d07f822b171c1a122c365be9f65ed',
+          completion: '86ca4f4ebf35c8167d472f2e81d942163773263b9d644b39cd2f0e17520c15e7', task: 'fda9ce8daf3e1fac2f4037dc241f45f04b799ff8b94a43fc524be18de9de77ac' },
+        { label: 'Route runtime memory archive batch 2/2', persona: '4d53843ba45153bce9650aa3b15569e55b0d07f822b171c1a122c365be9f65ed',
+          completion: '86ca4f4ebf35c8167d472f2e81d942163773263b9d644b39cd2f0e17520c15e7', task: '1fdd3fa010d4969e2767ec1bcfe8c68a2c4a5c4692beda0458873dbc51f957a4' },
+      ],
+      'USER.md compaction': [
+        { label: 'Consolidate local user profile', persona: '101adc0217657b569b62f9b4593db4b6c05c9b99d5b50f4bce00ff7c88b03f96',
+          completion: '90a2c2f1d10ae1af22296e6b95492fba8c3fba3474597a80196095001732f8b0', task: '0bb7e05d90746ad863088a86330efcc5d63ab90eee2f0d4fe7b75f57e1f4a830' },
+      ],
+      'document archive': [
+        { label: 'Plan managed document archive', persona: '079d9b022c83a76432b2e30df74c2ab0645ab9ad0699d9d97ad16200dc9b3193',
+          completion: '13618be70ede47bfde36f157aede093da819b3d3d790a16ecc19bd24546499b2', task: 'a99518a38c81da67924e77e8a3952e62cda37231f50d20753eb93b3c04761561' },
+      ],
+      reconcile: [
+        { label: 'Reconcile merged local memory', persona: '93c711b3dc920e849710fae0dc4e70106e1721d650bfd220a384b9140ab0631f',
+          completion: '38810bf8296a9665e4f24e234ccf3cb353f926921bf17df88d4104780043ae32', task: 'de45a175f4d54a02d45fb2d80e3de6457e71d631a098d968de5fe962e5d3f826' },
+      ],
+    })
   })
 
-  it('returns Source-owned bounded health evidence without control-plane paths', async () => {
-    const f = await compositionFixture()
-    releases.push(f.dispose)
-    await f.memorySpace()
-    const root = parent()
-    root.session.header!.cwd = f.workspace
-    await f.graph.composableTurns.beginTurn('root:health', agentScope(root, f.config), 'test')
-    const registered: ToolDefinition[] = []
-    registerTools({ tools: { register: (tool: ToolDefinition) => { registered.push(tool) } } } as unknown as HostContextShape, f.live, {} as MnemonSubagentCoordinator)
-    const status = await registered.find(tool => tool.name === 'mnemon_status')!.execute({} as never, { agent: root, signal: new AbortController().signal })
-    expect(status).toMatchObject({ memorySpaces: { active: 1 }, healthy: true })
-    expect(JSON.stringify(status)).not.toMatch(/cliPath|dataDir|memoryBodyDirectory|dbPath|byCategory|topEntities|apiKey/)
-    expect(JSON.stringify(status).length).toBeLessThan(5_000)
-    f.graph.composableTurns.endTurn('root:health')
+  it('names every delegated operation by a line the documented pattern matches', () => {
+    expect(DELEGATED_OPERATIONS.map(delegatedTaskLine).filter(line => !DELEGATED_TASK_LINE.test(line))).toEqual([])
+    expect(DELEGATED_TASK_LINE.source).toBe('^\\[dsh-mnemon:delegated [a-z-]+\\]$')
+    expect(new Set(DELEGATED_OPERATIONS.map(delegatedTaskLine)).size).toBe(DELEGATED_OPERATIONS.length)
   })
 
-  it('enforces configured automatic participation without a management escape in model tools', async () => {
-    const f = await compositionFixture({ memoryTopology: { layers: { runtime: { participation: { write: 'manual' } }, 'memory-spaces': { enabled: false } } } })
-    releases.push(f.dispose)
-    const registered: ToolDefinition[] = []
-    const coordinator = { recall: vi.fn(), runtime: vi.fn() } as unknown as MnemonSubagentCoordinator
-    registerTools({ tools: { register: (tool: ToolDefinition) => { registered.push(tool) } } } as unknown as HostContextShape, f.live, coordinator)
-    const signal = new AbortController().signal
-    await expect(registered.find(tool => tool.name === 'mnemon_recall')!.execute({ query: 'blocked' } as never, { agent: parent(), signal })).rejects.toThrow('does not allow automatic recall')
-    expect(() => registered.find(tool => tool.name === 'mnemon_runtime_memory')!.execute({ action: 'add', target: 'memory', content: 'blocked' } as never, { agent: parent(), signal })).toThrow('does not allow automatic write')
-    await expect(registered.find(tool => tool.name === 'mnemon_memory_bodies')!.execute({} as never, { agent: parent(), signal })).rejects.toThrow('does not allow automatic maintenance')
-    expect(coordinator.recall).not.toHaveBeenCalled()
-    expect(coordinator.runtime).not.toHaveBeenCalled()
+  it('specifies exact two-brace closing for array-terminated completion results (#772)', async () => {
+    const calls = subagents({ content: '---\nname: bundle\ndescription: Bundle skill.\n---\n', notes: 'ok', changes: [], files: [{ path: 'agents/openai.yaml', action: 'upsert', content: 'version: 1\n' }] })
+    await new MnemonSubagentCoordinator(calls.value, runtimeSource(), toolRegistry().value).skillTask(
+      parent(),
+      'Mnemon skill draft',
+      'Draft the bundle skill.',
+      { type: 'object', properties: { content: { type: 'string' }, files: { type: 'array', items: { type: 'object' } } }, required: ['content'] },
+      'Write one skill bundle.',
+      new AbortController().signal,
+    )
+    const persona = calls.start.mock.calls[0]?.[1]?.persona ?? ''
+    expect(persona).toContain('exactly two closing braces')
+    expect(persona).toContain(']}}')
+    expect(persona).toContain(']}}}')
+    expect(persona).not.toContain('a result ending in an array still needs the enclosing closing braces')
+  })
+
+  it('grants registered memory tools to delegated write and review children under a DSH 0.2.3 PTC root (#777)', async () => {
+    let readOnly = false
+    const ptcTools = {
+      registered: (name: string, scope: HostAgent) => scope === owner && (!readOnly || name === 'mnemon_document_search') ? { name } : undefined,
+      setRoot: () => () => {},
+      get: (name: string) => name === 'run_code' ? { name } : undefined,
+    }
+    const owner = { ...parent(), ctx: { ...parent().ctx, tools: ptcTools } } as unknown as HostAgent
+    const guards: Array<(execution: ToolExecution) => string | undefined> = []
+    const child = {
+      ...parent('subagent'),
+      id: 'ptc-write-child',
+      ctx: {
+        tools: {
+          ...ptcTools,
+          guard: (callback: (execution: ToolExecution) => string | undefined) => {
+            guards.push(callback)
+            return () => {}
+          },
+        },
+      },
+    } as unknown as HostAgent
+    const resultTools = toolRegistry()
+    const writeHost = subagents({ action: 'skipped', summary: 'No write needed.', memoryBodyIds: [], documentIds: [] }, 'completed', ['spawn'], child)
+    writeHost.start.mockImplementationOnce(async () => {
+      resultTools.publish(child, owner)
+      return {
+        id: child.id,
+        localAgent: child,
+        result: Promise.resolve({ output: [], structured: { action: 'skipped', summary: 'No write needed.', memoryBodyIds: [], documentIds: [] }, stopReason: 'completed' }),
+        dispose: writeHost.dispose,
+      }
+    })
+    const coordinator = new MnemonSubagentCoordinator(writeHost.value, runtimeSource(), resultTools.value)
+
+    await expect(coordinator.remember(owner, { content: 'Before tool registration.' }, new AbortController().signal))
+      .rejects.toThrow(/required memory tools/i)
+    expect(writeHost.start).not.toHaveBeenCalled()
+    const registered = new Map([
+      'mnemon_memory_bodies', 'mnemon_recall', 'mnemon_remember',
+      'mnemon_document_search', 'mnemon_runtime_memory', 'mnemon_document_create',
+    ].map(name => [name, true]))
+    coordinator.trackRegisteredTools(registered)
+    await coordinator.remember(owner, { content: 'Keep build baseline durable.' }, new AbortController().signal)
+
+    const writeCall = (writeHost.start.mock.calls[0] as unknown as [string, { toolFilter: { allow: string[] } }])[1]
+    expect(writeCall.toolFilter.allow).toEqual(expect.arrayContaining([
+      'mnemon_memory_bodies',
+      'mnemon_recall',
+      'mnemon_remember',
+      'mnemon_subagent_result',
+    ]))
+    expect(writeCall.toolFilter.allow).not.toContain('mnemon_forget')
+    expect(guards).toHaveLength(1)
+    expect(guards[0]!({ name: 'mnemon_remember', arguments: { memoryBodyId: 'project', content: 'x' }, agent: child, signal: new AbortController().signal })).toBeUndefined()
+    expect(guards[0]!({ name: 'run_code', agent: child, signal: new AbortController().signal })).toBeUndefined()
+    expect(guards[0]!({ name: 'cua', agent: child, signal: new AbortController().signal })).toContain('cannot execute "cua"')
+
+    const reviewHost = subagents({ summary: 'Nothing to keep.', action: 'skipped', memoryBodyIds: [] }, 'completed', ['spawn', 'fork'])
+    const reviewTools = toolRegistry()
+    const reviewCoordinator = new MnemonSubagentCoordinator(reviewTools.withReviewPublication(reviewHost.value), runtimeSource(), reviewTools.value)
+    reviewCoordinator.trackRegisteredTools(registered)
+    expect(reviewCoordinator.canReview(owner)).toBe(true)
+    await expect(reviewCoordinator.review(owner, new AbortController().signal)).resolves.toMatchObject({ delegated: true, action: 'skipped' })
+    const reviewCall = (reviewHost.start.mock.calls[0] as unknown as [string, { toolFilter: { allow: string[] } }])[1]
+    expect(reviewCall.toolFilter.allow).toEqual(expect.arrayContaining([
+      'mnemon_document_search',
+      'mnemon_runtime_memory',
+      'mnemon_document_create',
+      'mnemon_subagent_result',
+    ]))
+
+    readOnly = true
+    expect(reviewCoordinator.canReview(owner)).toBe(false)
+    await expect(reviewCoordinator.review(owner, new AbortController().signal)).resolves.toMatchObject({ delegated: false, action: 'skipped' })
+    expect(reviewHost.start).toHaveBeenCalledTimes(1)
+  })
+
+  it('restricts PTC-root delegated tools to live registerTools families when optional Sources are absent (#777)', async () => {
+    const contributions = new MemoryRuntime()
+    const stubSource = (typeId: string) => defineMemorySource({
+      manifest: { apiVersion: COMPOSABLE_MEMORY_API_VERSION, kind: 'source', typeId, packageName: 'test-source', role: 'external-memory', capabilities: ['project'], consistency: 'exact-snapshot' },
+      create: context => ({
+        facts: () => ({ sourceInstanceKey: context.sourceInstanceKey, sourceTypeId: typeId, role: 'external-memory', availability: 'ready', revision: '1', capabilities: ['project'], routeIds: [], actionIds: [] }),
+        project: () => ({ fragments: [] }),
+      }),
+    })
+    contributions.service.installContributions({ sources: [stubSource('runtime')] }, { instanceId: 'runtime' })
+    const host = subagents({ summary: 'Reviewed.', action: 'skipped', memoryBodyIds: [], documentIds: [] }, 'completed', ['spawn', 'fork'])
+    const resultTools = toolRegistry()
+    const coordinator = new MnemonSubagentCoordinator(resultTools.withReviewPublication(host.value), runtimeSource(), resultTools.value)
+    const stopTools = registerTools({ tools: { register: () => () => {} } } as unknown as HostContextShape, runtimeSource(), coordinator, contributions)
+    const owner = {
+      ...parent(),
+      ctx: {
+        ...parent().ctx,
+        tools: {
+          registered: (name: string, scope: HostAgent) => scope === owner ? { name } : undefined,
+          setRoot: () => () => {},
+          get: (name: string) => name === 'run_code' ? { name } : undefined,
+        },
+      },
+    } as unknown as HostAgent
+
+    try {
+      await expect(coordinator.review(owner, new AbortController().signal)).resolves.toMatchObject({ delegated: true, action: 'skipped' })
+      const reviewCall = (host.start.mock.calls[0] as unknown as [string, { toolFilter: { allow: string[] } }])[1]
+      expect(reviewCall.toolFilter.allow).toEqual(['mnemon_runtime_memory', 'mnemon_subagent_result'])
+
+      await expect(coordinator.remember(owner, { content: 'Should fail fast without memory-spaces tools.' }, new AbortController().signal))
+        .rejects.toThrow(/required memory tools/i)
+      expect(host.start).toHaveBeenCalledTimes(1)
+
+      contributions.service.installContributions({ sources: [stubSource('memory-spaces')] }, { instanceId: 'memory-spaces' })
+      const opaqueRoot = { ...owner, ctx: { ...owner.ctx, tools: { setRoot: () => () => {}, get: owner.ctx.tools!.get } } } as HostAgent
+      host.start.mockImplementationOnce(async () => {
+        const writeChild = resultTools.reviewChild('ptc-registered-write', opaqueRoot)
+        return {
+          id: writeChild.id,
+          localAgent: writeChild,
+          result: Promise.resolve({ output: [], structured: { summary: 'Saved.', action: 'skipped', memoryBodyIds: [], documentIds: [] }, stopReason: 'completed' }),
+          dispose: host.dispose,
+        }
+      })
+      expect(coordinator.canReview(opaqueRoot)).toBe(false)
+      await coordinator.remember(opaqueRoot, { content: 'Now memory-spaces tools are registered.' }, new AbortController().signal)
+      const writeCall = (host.start.mock.calls[1] as unknown as [string, { toolFilter: { allow: string[] } }])[1]
+      expect(writeCall.toolFilter.allow).toEqual(expect.arrayContaining([
+        'mnemon_memory_bodies',
+        'mnemon_recall',
+        'mnemon_remember',
+        'mnemon_subagent_result',
+      ]))
+    } finally {
+      stopTools()
+      coordinator.dispose()
+      await contributions.dispose()
+    }
+  })
+
+  it('fails fast before spawning a delegated write child when required memory tools are unavailable (#777)', async () => {
+    const host = subagents({ action: 'skipped', summary: 'Should not run.', memoryBodyIds: [], documentIds: [] }, 'completed', ['spawn'])
+    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(), toolRegistry().value)
+    const emptyNativeOwner = {
+      ...parent(),
+      ctx: { ...parent().ctx, tools: { get: () => undefined } },
+    } as unknown as HostAgent
+
+    await expect(coordinator.remember(emptyNativeOwner, { content: 'No tools exposed.' }, new AbortController().signal))
+      .rejects.toThrow(/required memory tools/i)
+    expect(host.start).not.toHaveBeenCalled()
+
+    const readOnlyOwner = {
+      ...parent(),
+      ctx: { ...parent().ctx, tools: { get: (name: string) => ['mnemon_memory_bodies', 'mnemon_recall'].includes(name) ? { name } : undefined } },
+    } as unknown as HostAgent
+    await expect(coordinator.remember(readOnlyOwner, { content: 'Missing remember tool.' }, new AbortController().signal))
+      .rejects.toThrow(/mnemon_remember/i)
+    expect(host.start).not.toHaveBeenCalled()
+
+    const answerHost = subagents({ answer: 'SQLite', citations: [] }, 'completed', ['spawn'])
+    const answerCoordinator = new MnemonSubagentCoordinator(answerHost.value, runtimeSource(), toolRegistry().value)
+    await expect(answerCoordinator.answer(emptyNativeOwner, 'Which store?', [], new AbortController().signal))
+      .resolves.toMatchObject({ answer: 'SQLite' })
+    expect(answerHost.start).toHaveBeenCalledOnce()
+  })
+
+  it('allows run_code transport only for PTC roots on DSH 0.2.3 text-only children (#777)', async () => {
+    const owner = parent()
+    const resultTools = toolRegistry()
+    const makeRootRegistryChild = (id: string, ptcRoot: boolean) => {
+      const guards: Array<(execution: ToolExecution) => string | undefined> = []
+      const child = {
+        ...parent('subagent'),
+        id,
+        session: {
+          header: { origin: 'subagent' },
+          snapshotEvents: () => [],
+          eventAt: () => undefined,
+          surface: { nodes: [] },
+          append: () => {},
+        },
+        ctx: {
+          get: (name: string) => name === 'agentPresets' ? { composedPreset: () => ptcRoot ? 'ptc' : 'native' } : undefined,
+          tools: {
+            setRoot: () => () => {},
+            get: (name: string) => ptcRoot && name === 'run_code' ? { name } : undefined,
+            guard: (callback: (execution: ToolExecution) => string | undefined) => {
+              guards.push(callback)
+              return () => {}
+            },
+          },
+        },
+      } as unknown as HostAgent
+      return { child, guards }
+    }
+
+    const ptcChild = makeRootRegistryChild('root-ptc-skill', true)
+    const nativeChild = makeRootRegistryChild('root-native-skill', false)
+    const host = subagents({ ok: true }, 'completed', ['spawn'])
+    host.start
+      .mockImplementationOnce(async () => {
+        resultTools.publish(ptcChild.child, owner)
+        return { id: ptcChild.child.id, localAgent: ptcChild.child, result: Promise.resolve({ output: [], structured: { ok: true }, stopReason: 'completed' }), dispose: host.dispose }
+      })
+      .mockImplementationOnce(async () => {
+        resultTools.publish(nativeChild.child, owner)
+        return { id: nativeChild.child.id, localAgent: nativeChild.child, result: Promise.resolve({ output: [], structured: { ok: true }, stopReason: 'completed' }), dispose: host.dispose }
+      })
+    const coordinator = new MnemonSubagentCoordinator(host.value, runtimeSource(), resultTools.value)
+    const schema = { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false }
+
+    await coordinator.skillTask(owner, 'Skill draft PTC', 'Write a draft', schema, 'Write skills.', new AbortController().signal)
+    await coordinator.skillTask(owner, 'Skill draft native', 'Write a draft', schema, 'Write skills.', new AbortController().signal)
+
+    expect(ptcChild.guards[0]!({ name: 'run_code', agent: ptcChild.child, signal: new AbortController().signal })).toBeUndefined()
+    expect(ptcChild.guards[0]!({ name: 'mnemon_subagent_result', agent: ptcChild.child, signal: new AbortController().signal })).toBeUndefined()
+    expect(ptcChild.guards[0]!({ name: 'cua', agent: ptcChild.child, signal: new AbortController().signal })).toContain('cannot execute "cua"')
+
+    expect(nativeChild.guards[0]!({ name: 'run_code', agent: nativeChild.child, signal: new AbortController().signal })).toContain('cannot execute "run_code"')
+    expect(nativeChild.guards[0]!({ name: 'cua', agent: nativeChild.child, signal: new AbortController().signal })).toContain('cannot execute "cua"')
+  })
+
+  it('instructs PTC idle reviews and writes to invoke Mnemon tools through run_code and skips when mnemon_subagent_result is unavailable (#811)', async () => {
+    let resultVisible = true
+    const ptcTools = {
+      setRoot: () => () => {},
+      get: (name: string) => name === 'run_code' ? { name } : undefined,
+      registered: (name: string, scope?: HostAgent) => {
+        if (scope !== undefined && scope !== owner) return undefined
+        if (name === 'mnemon_subagent_result') return resultVisible ? { name } : undefined
+        return { name }
+      },
+    }
+    const owner = { ...parent(), ctx: { ...parent().ctx, tools: ptcTools } } as unknown as HostAgent
+    const registered = new Map([
+      'mnemon_memory_bodies', 'mnemon_recall', 'mnemon_remember',
+      'mnemon_document_search', 'mnemon_runtime_memory', 'mnemon_document_create',
+    ].map(name => [name, true]))
+
+    const host = subagents({ summary: 'Reviewed.', action: 'skipped', memoryBodyIds: [], documentIds: [] }, 'completed', ['spawn', 'fork'])
+    const resultTools = toolRegistry()
+    const coordinator = new MnemonSubagentCoordinator(resultTools.withReviewPublication(host.value), runtimeSource(), resultTools.value)
+    coordinator.trackRegisteredTools(registered)
+
+    const standaloneRequests: Array<{ persona: string; allowedTools: string[] }> = []
+    coordinator.setIsolatedReviewRunner(async request => {
+      standaloneRequests.push({ persona: request.persona, allowedTools: request.allowedTools })
+      const requestId = request.persona.match(/requestId `([^`]+)`/u)?.[1]
+      const resultDef = resultTools.definitions.find(tool => tool.name === 'mnemon_subagent_result')!
+      const child = { ...parent('subagent'), id: request.sessionId } as unknown as HostAgent
+      const exec = { name: 'mnemon_subagent_result', agent: child, signal: request.signal, concludeTurn: () => {} }
+      await resultDef.execute({ requestId, result: { action: 'skipped', summary: 'Checked via run_code.', memoryBodyIds: [], documentIds: [] } } as never, exec as never)
+      resultTools.emit('tools/result', exec, { isError: false, value: { recorded: true } })
+      return { stopReason: 'completed' }
+    })
+
+    await expect(coordinator.review(owner, new AbortController().signal, () => {})).resolves.toMatchObject({ delegated: true, action: 'skipped' })
+    expect(standaloneRequests).toHaveLength(1)
+    expect(standaloneRequests[0]!.persona).toContain('run_code')
+    expect(standaloneRequests[0]!.persona).toContain('await tools.mnemon_document_search')
+    expect(standaloneRequests[0]!.persona).toContain('await tools.mnemon_subagent_result')
+    expect(standaloneRequests[0]!.persona).not.toContain('exactly two closing braces')
+
+    await coordinator.remember(owner, { content: 'Keep PTC writes inside run_code.' }, new AbortController().signal)
+    const writePersona = (host.start.mock.calls[0] as unknown as [string, { persona: string }])[1].persona
+    expect(writePersona).toContain('run_code')
+    expect(writePersona).toContain('await tools.mnemon_subagent_result')
+    expect(writePersona).not.toContain('exactly two closing braces')
+
+    resultVisible = false
+    expect(coordinator.canReview(owner)).toBe(false)
+    await expect(coordinator.review(owner, new AbortController().signal, () => {})).resolves.toMatchObject({
+      delegated: false,
+      action: 'skipped',
+      summary: expect.stringContaining('mnemon_subagent_result'),
+    })
+    await expect(coordinator.remember(owner, { content: 'Should fail fast without result tool.' }, new AbortController().signal))
+      .rejects.toThrow(/mnemon_subagent_result/i)
+    expect(standaloneRequests).toHaveLength(1)
+    expect(host.start).toHaveBeenCalledTimes(1)
+  })
+
+  it('omits unavailable document-tool instructions from idle review personas when document tools are not exposed (#811)', async () => {
+    const contributions = new MemoryRuntime()
+    const stubSource = (typeId: string) => defineMemorySource({
+      manifest: { apiVersion: COMPOSABLE_MEMORY_API_VERSION, kind: 'source', typeId, packageName: 'test-source', role: 'external-memory', capabilities: ['project'], consistency: 'exact-snapshot' },
+      create: context => ({
+        facts: () => ({ sourceInstanceKey: context.sourceInstanceKey, sourceTypeId: typeId, role: 'external-memory', availability: 'ready', revision: '1', capabilities: ['project'], routeIds: [], actionIds: [] }),
+        project: () => ({ fragments: [] }),
+      }),
+    })
+    contributions.service.installContributions({ sources: [stubSource('runtime')] }, { instanceId: 'runtime' })
+    const host = subagents({ summary: 'Reviewed runtime only.', action: 'skipped', memoryBodyIds: [], documentIds: [] }, 'completed', ['spawn', 'fork'])
+    const resultTools = toolRegistry()
+    const coordinator = new MnemonSubagentCoordinator(resultTools.withReviewPublication(host.value), runtimeSource(), resultTools.value)
+    const stopTools = registerTools({ tools: { register: () => () => {} } } as unknown as HostContextShape, runtimeSource(), coordinator, contributions)
+    const owner = {
+      ...parent(),
+      ctx: {
+        ...parent().ctx,
+        tools: {
+          setRoot: () => () => {},
+          get: (name: string) => name === 'run_code' ? { name } : undefined,
+          registered: (name: string, scope?: HostAgent) => scope === undefined || scope === owner ? { name } : undefined,
+        },
+      },
+    } as unknown as HostAgent
+
+    try {
+      await expect(coordinator.review(owner, new AbortController().signal)).resolves.toMatchObject({ delegated: true, action: 'skipped' })
+      const reviewCall = (host.start.mock.calls[0] as unknown as [string, { persona: string; toolFilter: { allow: string[] } }])[1]
+      expect(reviewCall.toolFilter.allow).toEqual(['mnemon_runtime_memory', 'mnemon_subagent_result'])
+      expect(reviewCall.persona).not.toContain('mnemon_document_search')
+      expect(reviewCall.persona).not.toContain('mnemon_document_create')
+    } finally {
+      stopTools()
+      coordinator.dispose()
+      await contributions.dispose()
+    }
+  })
+
+  it('gives unconditional run_code completion instructions on DSH 0.2.2 setExecutor PTC sessions (#818)', async () => {
+    const base = parent()
+    const executorTools = {
+      setExecutor: () => () => {},
+      executable: (name: string) => ({ name }),
+      get: (name: string) => name === 'run_code' ? undefined : { name },
+    }
+    const headerPtcOwner = {
+      ...base,
+      session: { ...base.session, requestHeader: () => ({ tools: [{ name: 'run_code' }] }) },
+      ctx: { ...base.ctx, tools: executorTools },
+    } as unknown as HostAgent
+    const presetPtcOwner = {
+      ...base,
+      session: { ...base.session, header: { agentPreset: 'ptc' } },
+      ctx: {
+        ...base.ctx,
+        tools: executorTools,
+        get: (name: string) => name === 'agentPresets' ? { composedPreset: () => 'ptc' } : undefined,
+      },
+    } as unknown as HostAgent
+
+    const reviewHost = subagents({ summary: 'Reviewed.', action: 'skipped', memoryBodyIds: [], documentIds: [] }, 'completed', ['spawn', 'fork'])
+    const reviewTools = toolRegistry()
+    const reviewCoordinator = new MnemonSubagentCoordinator(reviewTools.withReviewPublication(reviewHost.value), runtimeSource(), reviewTools.value)
+    const registered = new Map([
+      'mnemon_memory_bodies', 'mnemon_recall', 'mnemon_remember',
+      'mnemon_document_search', 'mnemon_runtime_memory', 'mnemon_document_create',
+    ].map(name => [name, true]))
+    reviewCoordinator.trackRegisteredTools(registered)
+    await reviewCoordinator.review(headerPtcOwner, new AbortController().signal)
+
+    const writeHost = subagents({ summary: 'Stored.', action: 'stored', memoryBodyIds: [], documentIds: [] }, 'completed', ['spawn', 'fork'])
+    const writeTools = toolRegistry()
+    const writeCoordinator = new MnemonSubagentCoordinator(writeTools.withReviewPublication(writeHost.value), runtimeSource(), writeTools.value)
+    writeCoordinator.trackRegisteredTools(registered)
+    await writeCoordinator.remember(presetPtcOwner, { content: 'Use run_code in PTC preset.' }, new AbortController().signal)
+
+    const reviewPersonaText = (reviewHost.start.mock.calls[0] as unknown as [string, { persona: string }])[1].persona
+    const writePersonaText = (writeHost.start.mock.calls[0] as unknown as [string, { persona: string }])[1].persona
+    for (const text of [reviewPersonaText, writePersonaText]) {
+      expect(text).toContain('Use run_code for every Mnemon tool call.')
+      expect(text).toContain('await tools.mnemon_subagent_result')
+      expect(text).not.toContain('exactly two closing braces')
+      expect(text).not.toContain('When your only listed tool is `run_code`')
+    }
   })
 })

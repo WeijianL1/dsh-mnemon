@@ -2,8 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { writeClipboard } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { VersionComponentStatus, VersionInstallMode, VersionPackageStatus, VersionStatus, VersionUpdateResult } from '../host/protocol.ts'
 import { MnemonClient } from './api.ts'
+import { Reveal } from './feedback.tsx'
 import type { MnemonTranslate } from './locales.ts'
 import { message, SidebarModal, useT } from './page-kit.tsx'
+import { MnemonTooltip } from './tooltip.tsx'
 import { clearStarterUpdate, recordStarterUpdate, type StarterUpdateRecord } from './starter-update.ts'
 import css from './MnemonView.module.css'
 
@@ -38,7 +40,6 @@ function versionState(component: VersionComponentStatus): 'missing' | 'unknown' 
   if (component.restartRequired) return 'restart'
   if (component.current === undefined || component.latest === undefined || component.checkError !== undefined) return 'unknown'
   if (component.outdated) return 'available'
-  // A local or prerelease build can be ahead of the published release.
   return component.current.replace(/^v/, '') === component.latest.replace(/^v/, '') ? 'current' : 'local'
 }
 
@@ -86,7 +87,6 @@ function dshInstallLabel(t: MnemonTranslate, component: VersionComponentStatus):
 export function VersionDialog(props: {
   client: MnemonClient
   writeEnabled: boolean
-  /** The Starter update this page started before DSH swapped in this client, which reopened the dialog. */
   resumedUpdate?: StarterUpdateRecord | undefined
   onClose: () => void
   onRefreshStatus: () => void
@@ -135,7 +135,6 @@ export function VersionDialog(props: {
     setUpdating(component.id)
     setError(null)
     setResult(null)
-    // DSH swaps in the new client once the Starter's files change; that client reopens this dialog from the record.
     if (component.id === 'dsh-mnemon') recordStarterUpdate({ from: component.current, to: component.latest })
     try {
       const next = await props.client.updateVersion(component.id)
@@ -156,8 +155,6 @@ export function VersionDialog(props: {
   }
   const updatingBusy = updating !== null
   const controlsBusy = checking || updatingBusy
-  // The update's own reply went to the client DSH replaced. The Host keeps how it ended; a Host
-  // from before it kept that leaves only its pending restart to go by.
   const resumed = props.resumedUpdate
   const starter = snapshot?.components.find(component => component.id === 'dsh-mnemon')
   const outcome = result === null && error === null && resumed !== undefined && snapshot?.lastUpdate?.component === 'dsh-mnemon'
@@ -190,8 +187,8 @@ export function VersionDialog(props: {
         return <article key={component.id} data-outdated={component.outdated || undefined}>
           <header><div><strong>{component.name}</strong><span>{versionModeLabel(t, component.installMode, component.id === 'mnemon')}</span></div><em data-state={state}>{t(`versions.${state}`)}</em></header>
           <div className={css.versionNumbers}><div><small>{t('versions.installed')}</small><code>{component.current ?? '—'}</code></div><span>→</span><div><small>{t('versions.latest')}</small><code>{component.latest ?? '—'}</code></div></div>
-          {component.id === 'mnemon' && component.executablePath !== undefined && <small className={css.versionLocation} title={component.executablePath}><span>{t('versions.executable')}</span><code>{component.executablePath}</code></small>}
-          {component.id === 'dsh-mnemon' && component.installPath !== undefined && <small className={css.versionLocation} title={component.installPath}><span>{dshInstallLabel(t, component)}</span><code>{component.installPath}</code></small>}
+          {component.id === 'mnemon' && component.executablePath !== undefined && <MnemonTooltip label={component.executablePath} side="top" maxWidth={420} onlyWhenClipped clippedSelector="code"><small className={css.versionLocation}><span>{t('versions.executable')}</span><code>{component.executablePath}</code></small></MnemonTooltip>}
+          {component.id === 'dsh-mnemon' && component.installPath !== undefined && <MnemonTooltip label={component.installPath} side="top" maxWidth={420} onlyWhenClipped clippedSelector="code"><small className={css.versionLocation}><span>{dshInstallLabel(t, component)}</span><code>{component.installPath}</code></small></MnemonTooltip>}
           {component.restartRequired && <p className={css.versionNotice} role="status">{t('versions.restartRequired')}</p>}
           {component.checkError !== undefined && <p className={css.versionNotice}>{t('versions.latestUnavailable')}</p>}
           <footer><p>{versionHint(t, component)}</p>{updateButton(component)}</footer>
@@ -200,13 +197,13 @@ export function VersionDialog(props: {
             <button type="button" className={css.versionPackagesToggle} aria-expanded={packagesOpen} aria-controls="mnemon-version-packages" onClick={() => setPackagesOpen(open => !open)}>
               <span aria-hidden="true">{packagesOpen ? '▾' : '▸'}</span><strong>{t('versions.packages', { count: packages.length })}</strong><small>{outdated > 0 ? t('versions.packagesOutdated', { count: outdated }) : t(packagesOpen ? 'versions.packagesHide' : 'versions.packagesDetail')}</small>
             </button>
-            {packagesOpen && <div id="mnemon-version-packages">
+            <Reveal>{packagesOpen && <div id="mnemon-version-packages">
               <p className={css.versionNotice}>{t('versions.packagesHint')}</p>
               {(['source', 'strategy', 'provider'] as const).map(kind => {
                 const members = packages.filter(item => item.kind === kind)
                 return members.length === 0 ? null : <section key={kind} aria-label={t(`versions.kind.${kind}`)}><h4>{t(`versions.kind.${kind}`)}</h4><ul>{members.map(renderPackage)}</ul></section>
               })}
-            </div>}
+            </div>}</Reveal>
           </div>}
         </article>
       })}</div>}

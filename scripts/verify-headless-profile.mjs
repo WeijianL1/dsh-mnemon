@@ -5,10 +5,13 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { STARTER_ENHANCEMENT_PACKAGES } from '../src/host/starter-components.ts'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const dshBin = process.env.DSH_MNEMON_PROBE_BIN ?? join(root, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
+const hostBin = process.env.DSH_MNEMON_PROBE_BIN || process.env.MNEMON_E2E_DSH
+const dshBin = hostBin ? resolve(hostBin) : join(root, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
 const marker = 'HEADLESS_MNEMON_READY'
+const upgradeMemoryMarker = 'Synthetic upgrade fixture: project checkpoints stay in SQLite.'
 const arguments_ = process.argv.slice(2)
 const options = new Map()
 for (let index = 0; index < arguments_.length; index += 2) {
@@ -19,7 +22,7 @@ if (options.has('--package') !== options.has('--registry')) throw new Error('--p
 if (options.has('--upgrade-from') !== options.has('--upgrade-registry')) throw new Error('--upgrade-from and --upgrade-registry must be supplied together')
 if (options.has('--upgrade-from') && !options.has('--package')) throw new Error('--upgrade-from requires a target --package')
 if (options.has('--strategy-extensions') && options.get('--strategy-extensions') !== 'true') throw new Error('--strategy-extensions expects true')
-const extensionNames = ['dsh-mnemon-strategy-scoped', 'dsh-mnemon-strategy-light-context', 'dsh-mnemon-strategy-auto-capture']
+const extensionNames = STARTER_ENHANCEMENT_PACKAGES
 const extensionNameSet = new Set(extensionNames)
 const extensionsEnabled = options.has('--strategy-extensions')
 
@@ -71,7 +74,6 @@ const server = createServer(async (request, response) => {
       'cache-control': 'no-cache',
       connection: 'keep-alive',
     })
-    // DSH's DeepSeek adapter speaks the Messages streaming protocol.
     const model = requests.at(-1).model
     const event = value => response.write(`event: ${value.type}\ndata: ${JSON.stringify(value)}\n\n`)
     event({ type: 'message_start', message: { id: `msg-${requests.length}`, type: 'message', role: 'assistant', model, content: [], usage: { input_tokens: 10, output_tokens: 0 } } })
@@ -121,15 +123,20 @@ try {
     const initialExecution = await run(['--profile', 'headless', 'Initialize isolated memory before upgrading Mnemon.'], { cwd: workspaceRoot, env })
     assertSuccess('running the pre-upgrade Headless profile', initialExecution)
     if (!initialExecution.stdout.includes(marker)) throw new Error(`Pre-upgrade Headless output did not contain ${marker}:\n${initialExecution.stdout}`)
-    upgradeMemory = await readFile(join(storageRoot, 'runtime', 'memories.json'), 'utf8')
+    const memoryPath = join(storageRoot, 'runtime', 'memories.json')
+    const memory = JSON.parse(await readFile(memoryPath, 'utf8'))
+    memory.entries.push({ content: upgradeMemoryMarker, target: 'memory', importance: 'normal',
+      created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z' })
+    await writeFile(memoryPath, JSON.stringify(memory, null, 2) + '\n')
+    requests.length = 0
+    const seededExecution = await run(['--profile', 'headless', 'Verify the retained synthetic project memory before upgrading.'], { cwd: workspaceRoot, env })
+    assertSuccess('reading synthetic memory on the pre-upgrade Headless profile', seededExecution)
+    if (!JSON.stringify(requests).includes(upgradeMemoryMarker)) throw new Error('Pre-upgrade Headless did not read the synthetic Runtime entry')
+    upgradeMemory = await readFile(memoryPath, 'utf8')
     requests.length = 0
   }
 
-  // link: skips dependency installation. Explicitly link the same plugin set
-  // that a normal install resolves from the Starter's semver dependencies.
   const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
-  // Root owns the disabled enhancement Entries. Adding their self-registering
-  // bundles as separate Profile layers would intentionally duplicate ids.
   const plugins = Object.keys(manifest.dependencies).filter(name => name.startsWith('dsh-mnemon-') && !extensionNameSet.has(name))
   const packages = options.has('--package')
     ? [options.get('--package')]
@@ -139,9 +146,6 @@ try {
   ], { env, timeoutMs: 120_000 })
   assertSuccess('installing dsh-mnemon into the Headless profile', install)
 
-  // The verification exercises Mnemon composition, not DSH's native PTY
-  // transport. Disable the unrelated shell stack so the check remains
-  // hermetic on CI Node/platform combinations without a node-pty prebuild.
   const profilePatchPath = join(dshHome, 'profiles', 'headless', 'cordis.patch.yml')
   const profileOverrides = `
 - id: subprocess
@@ -169,6 +173,13 @@ try {
   ).join(''))
   await writeFile(profilePatchPath, profileOverrides)
 
+  if (extensionsEnabled) {
+    await mkdir(join(storageRoot, 'state'), { recursive: true })
+    await writeFile(join(storageRoot, 'state', 'memory-providers.json'), `${JSON.stringify({
+      version: 4, services: { holographic: { dataPath: join(storageRoot, 'holographic-facts.json') } }, enabled: { holographic: true }, bodies: [],
+    })}\n`, { mode: 0o600 })
+  }
+
   const execution = await run(['--profile', 'headless', 'Verify that the Mnemon tool surface is available.'], {
     cwd: workspaceRoot,
     env,
@@ -182,6 +193,14 @@ try {
   const required = ['mnemon_status', 'mnemon_recall', 'mnemon_document_search', 'mnemon_document_create', 'mnemon_runtime_memory', 'mnemon_remember', 'mnemon_view_route', 'mnemon_view_action']
   const missing = required.filter(name => !toolNames.has(name))
   if (missing.length > 0) throw new Error(`Headless model request is missing Mnemon tools: ${missing.join(', ')}`)
+  const mnemonWireOrder = [
+    'mnemon_document_create', 'mnemon_document_manage', 'mnemon_document_search', 'mnemon_forget', 'mnemon_link',
+    'mnemon_memory_bodies', 'mnemon_memory_body_create', 'mnemon_memory_body_merge', 'mnemon_memory_body_update',
+    'mnemon_recall', 'mnemon_related', 'mnemon_remember', 'mnemon_runtime_memory', 'mnemon_status',
+    'mnemon_subagent_result', 'mnemon_view_action', 'mnemon_view_route',
+  ]
+  const mnemonOrder = toolRequest.tools.map(tool => tool?.name).filter(name => typeof name === 'string' && name.startsWith('mnemon_'))
+  if (JSON.stringify(mnemonOrder) !== JSON.stringify(mnemonWireOrder)) throw new Error(`Headless Mnemon wire tool order changed: ${mnemonOrder.join(', ')}`)
   if (extensionsEnabled) {
     const prompt = JSON.stringify([toolRequest.system, toolRequest.messages])
     for (const expected of ['Source order expresses preference', 'MNEMON OPTIONAL AUTO CAPTURE']) {
@@ -190,13 +209,12 @@ try {
   }
   if (!existsSync(join(storageRoot, 'runtime', 'memories.json'))) throw new Error('Headless plugin did not initialize isolated runtime memory')
   if (upgradeMemory !== undefined && await readFile(join(storageRoot, 'runtime', 'memories.json'), 'utf8') !== upgradeMemory) throw new Error('Package upgrade changed existing Runtime Memory bytes')
+  if (upgradeMemory !== undefined && !JSON.stringify(toolRequest).includes(upgradeMemoryMarker)) throw new Error('Upgraded Headless did not read the retained synthetic Runtime entry')
 
-  // DSH imports the legacy settings file into the profile and keeps it unchanged as a backup.
   if (existsSync(settingsPath) || await readFile(`${settingsPath}.imported`, 'utf8') !== legacySettings) throw new Error('DSH did not retain the legacy settings file as its import backup')
   const imported = await readFile(profilePatchPath, 'utf8')
   if (!imported.includes('displayMode: builtin') || imported.includes('displayMode: buildin')) throw new Error('Headless did not persist the canonical builtin displayMode')
   if (!imported.includes('timeoutMs: 25000')) throw new Error('Placement migration changed unrelated configuration')
-  // The next start recovers Mnemon's retained preferences once; later starts change nothing.
   let recovered
   for (const label of ['recovering retained Mnemon settings', 'restarting Headless with recovered Mnemon settings']) {
     const restarted = await run(['--profile', 'headless', 'Verify that normalized Mnemon settings survive a restart.'], { cwd: workspaceRoot, env })
@@ -217,7 +235,13 @@ try {
   })
   assertSuccess('running Headless with the Mnemon Starter disabled', disabledExecution)
   if (!disabledExecution.stdout.includes(marker)) throw new Error('Mnemon-disabled Headless output did not contain the model marker')
-  const pendingEntries = disabledExecution.stderr.split(/\r?\n/u).filter(line => line.includes('waiting for service:'))
+  const disabledServices = new Set(['subprocess'])
+  const pendingEntries = disabledExecution.stderr.split(/\r?\n/u).filter(line => {
+    const match = /waiting for service:\s*([a-zA-Z0-9._-]+)/u.exec(line)
+    if (match === null) return false
+    if (line.includes('mnemon')) return true
+    return !disabledServices.has(match[1])
+  })
   if (pendingEntries.length > 0) throw new Error(`Mnemon-disabled Headless left dependent Entries pending:\n${pendingEntries.join('\n')}`)
   const disabledToolNames = new Set(requests.flatMap(request => Array.isArray(request.tools)
     ? request.tools.map(tool => tool?.name).filter(name => typeof name === 'string')

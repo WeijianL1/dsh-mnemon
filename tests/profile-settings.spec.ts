@@ -2,11 +2,11 @@ import { Context, type Fiber } from '@deepseek-ai/cordis'
 import { createVolatile } from '@deepseek-ai/cosmokit'
 import z from '@deepseek-ai/schemastery'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { Config, InteractionConfig } from '../src/host/config.ts'
+import { Config, InteractionConfig, SkillsConfig } from '../src/host/config.ts'
 import type { HostContextShape, HostSettingsService } from '../src/host/dsh.ts'
-import type { SettingsOperation } from '../src/host/protocol.ts'
+import { DEFAULT_SKILLS_CONFIG, type SettingsOperation } from '../src/host/protocol.ts'
 import { ProfileMnemonSettings } from '../src/host/settings-service.ts'
-import { legacySchema, schema as ViewSchema } from '../src/host/view-preferences.ts'
+import { schema as ViewSchema } from '../src/host/view-preferences.ts'
 
 type Descriptor = ReturnType<HostSettingsService['describe']>[number]
 type Entry = { id: string; options: { id: string; config: Record<string, unknown> } }
@@ -67,7 +67,6 @@ function registerNamespaces(target: Mounted): void {
   target.settings.register('mnemon', Config, { base: {}, applies: 'live' })
   target.settings.register('mnemon-ui', InteractionConfig, { base: { turnBar: true, saveAction: true }, applies: 'live' })
   target.settings.register(viewNamespace, ViewSchema, { base: { entries: {} }, applies: 'live' })
-  target.settings.register(legacyNamespace, legacySchema, { base: { sources: {} }, applies: 'live' })
 }
 
 describe('profile settings facade', () => {
@@ -185,6 +184,20 @@ describe('profile settings facade', () => {
     expect(firstListener.mock.calls.map(([ns]) => ns)).toEqual(['mnemon', 'mnemon-ui', viewNamespace])
   })
 
+  it('keeps 技能管理 settings in their own live namespace, apart from the runtime', async () => {
+    const f = fixture()
+    const target = await f.mount('skills-mnemon')
+    registerNamespaces(target)
+    target.settings.register('mnemon-skills', SkillsConfig, { base: { ...DEFAULT_SKILLS_CONFIG }, applies: 'live' })
+    await target.settings.mutate('mnemon-skills', [{ op: 'set', path: ['evolution'], value: true }, { op: 'set', path: ['allowCreate'], value: false }], 3)
+    expect(f.forms.mutate).toHaveBeenLastCalledWith('skills-mnemon', [{ op: 'set', path: ['skills', 'evolution'], value: true }, { op: 'set', path: ['skills', 'allowCreate'], value: false }], 3)
+    const listener = vi.fn()
+    target.settings.onUpdated(listener)
+    f.commit(target, { skills: createVolatile({ ...DEFAULT_SKILLS_CONFIG, evolution: true, allowCreate: false }) }, [['skills', 'evolution'], ['skills', 'allowCreate']])
+    // Turning self-evolution on reaches 技能管理 alone; the memory runtime is not rebuilt for it.
+    expect(listener).toHaveBeenCalledExactlyOnceWith('mnemon-skills', expect.objectContaining({ evolution: true, allowCreate: false, allowUpdate: true, hints: true }))
+  })
+
   it('disposes its presentation and subscriptions with the owning fiber', async () => {
     const f = fixture()
     const target = await f.mount()
@@ -219,14 +232,14 @@ describe('profile settings facade', () => {
     const described = target.settings.describe({ redactSecrets: true })
     expect(f.forms.describe).toHaveBeenCalledWith({ redactSecrets: true })
     expect(described.map(item => [item.ns, item.revision])).toEqual([
-      ['mnemon', 12], ['mnemon-ui', 12], [viewNamespace, 12], [legacyNamespace, 12],
+      ['mnemon', 12], ['mnemon-ui', 12], [viewNamespace, 12],
     ])
     expect(described.find(item => item.ns === 'mnemon-ui')).toEqual({
       ns: 'mnemon-ui', value: { turnBar: false, saveAction: true }, base: { turnBar: true, saveAction: true },
       user: { turnBar: false }, revision: 12, applies: 'live',
     })
     expect(described.find(item => item.ns === 'mnemon')?.value).toMatchObject({ displayMode: 'builtin' })
-    expect(described.find(item => item.ns === legacyNamespace)?.value).toEqual({})
+    expect(() => target.settings.register(legacyNamespace, ViewSchema, { base: {}, applies: 'live' })).toThrow('Unsupported')
   })
 
   it.each(['missing-form', 'missing-base'] as const)('does not reconstruct secrets in redacted %s fallback values', async missing => {

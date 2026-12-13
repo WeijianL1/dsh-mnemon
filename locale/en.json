@@ -1,3 +1,6 @@
 {
-  "meta": {}
+  "meta": {
+    "title": "DSH Mnemon",
+    "detail": "locale/detail.en.md"
+  }
 }

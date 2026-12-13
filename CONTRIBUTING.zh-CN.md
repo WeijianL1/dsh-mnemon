@@ -4,6 +4,8 @@
 
 欢迎为 dsh-mnemon 贡献代码。本文件定义 Issue、Pull Request、验证和维护规则；实现细节与测试场景见[开发和验证指南](./docs/zh-CN/development/README.md)。
 
+仓库的全部协作规范统一沉淀在标准开源文档（`CONTRIBUTING.zh-CN.md`、`ISSUE_TRIAGE.zh-CN.md`、`.github/` 模板与 `docs/`）中，并由自动化 CI 校验守卫，不额外维护工具专属说明文件（如 `AGENT.md`）。人类贡献者与编码工具遵循同一份权威规范。
+
 ## PR 范围
 
 本仓库接受以下外部 PR：
@@ -18,7 +20,7 @@
 
 ## 开发前置
 
-- Node.js `^22.19.0 || >=24.0.0`；DSH 0.1.1-rc.2 使用 Node 20 缺失的宿主原语，CI 使用 pnpm 10.13.1 覆盖 Node.js 22.19 与 24；
+- Node.js `^22.19.0 || >=24.11.0`，这是锁定的 DSH 开发 Profile 与构建工具所需（已发布的入口仍可在 Node 20 导入）；CI 使用 pnpm 10.13.1 覆盖 Node.js 22.19 与 24；
 - 仅使用正式发布的 `@deepseek-ai/*` NPM 契约，禁止修改 DSH 源码或让 tsconfig 指向 DSH 源码 checkout；
 - 不要在仓库配置、测试夹具、日志、截图或 PR 描述中提交 token、凭据、私有记忆、敏感路径或未脱敏日志；
 - `lib/` 是构建生成物，不进入版本库，也不得手工编辑。
@@ -56,16 +58,18 @@ fix(client): honor trusted remote management grant
 1. **基于最新 main**：提交前 rebase 或合并最新 `main`，解决冲突并重新验证。
 2. **完整验证**：默认运行 `pnpm run verify`；若无法运行某一项，在 PR 中写明原因、替代验证和剩余风险。
 3. **定向回归**：为缺陷补充失败前和通过后的回归测试；UI 行为同时验证授权和拒绝路径。
-4. **真实证据**：用户可见变更附本地截图或短视频；Host、CLI、Headless 变更附脱敏日志或操作结果。
-5. **双语同步**：长期文档在 `docs/en/` 和 `docs/zh-CN/` 保持同名、同职责；根 README 同步维护 `README.md` 和 `README.zh-CN.md`。
-6. **安全与数据**：持久化格式、路径、RPC authority、Provider 凭据或导入导出变更必须说明兼容、迁移或拒绝、回滚和数据保留行为。
-7. **边界稳定**：`src/host/protocol.ts` 是可在浏览器使用的 Client 与 Host wire DTO 来源；不得在浏览器半区引入可执行的 Host 模块。
-8. **AI 披露**：按 PR 模板如实填写使用的模型和编码工具；贡献者仍对最终代码、验证和安全负责。
-9. **不提交生成物**：确认工作区不包含 `lib/` 或临时 Provider lab 数据。
+4. **按需提供评审证据**：截图或短视频能帮助评审判断重要 WebUI 变更时，附上关键界面的前后对比或新状态即可。素材可直接作为 GitHub PR 附件。维护者可以用 `node scripts/upload-pr-evidence.mjs` 上传脱敏证据至 `mnemon-dev/assets`，并用完整提交 SHA 引用。评审用的二进制素材保留在 `main` 之外，发布验收包放在 GitHub Release 或 CI Artifact。Host、CLI、Headless 变更附脱敏日志或命令结果。
+5. **双语同步**：长期文档在 `docs/en/` 和 `docs/zh-CN/` 保持同名、同职责；同步维护 `README.md`、`README.zh-CN.md`、`CHANGELOG.md` 与 `CHANGELOG.zh-CN.md`。产品文档素材统一按语义目录存放在 `docs/assets/` 且不得保留无引用文件。
+6. **编写简洁自解释的代码**：优先用清晰的模块组织、准确的命名、精炼的纯辅助函数与可执行的回归测试表达意图，而不是堆砌叙述性注释。避免过长命名与无意义的代号命名（如 `x1`、`tmp`、`bar`），清理死代码与未用绑定（`tsc --noUnusedLocals --noUnusedParameters`），仅保留机器消费指令（如 shebang、`@ts-expect-error`、`@vitest-environment` 与 `@deprecated`）。
+7. **边界单点校验，拒绝过度防御**：输入、路径、权限与完整性校验只在外部信任边界执行一次（如 CLI/RPC 入口、持久化读盘、外部 HTTP/Provider 响应、发布 workflow 入口），越过边界后信任类型系统与上游不变量。不为“绕过上游门禁的人造调用”在内部多层叠加重复校验、重复哈希或额外子进程检查。
+8. **安全与数据**：持久化格式、路径、RPC authority、Provider 凭据或导入导出变更必须说明兼容、迁移或拒绝、回滚和数据保留行为。
+9. **边界稳定**：`src/host/protocol.ts` 是可在浏览器使用的 Client 与 Host wire DTO 来源；不得在浏览器半区引入可执行的 Host 模块。
+10. **AI 披露**：按 PR 模板如实填写使用的模型和编码工具；贡献者仍对最终代码、验证和安全负责。
+11. **不提交生成物**：确认工作区不包含 `lib/` 或临时 Provider lab 数据。
 
 ## 文档和持久化约束
 
-- 修改用户可见行为时检查 `ui-guide.md`、`getting-started.md`、`configuration.md` 和 `operations.md` 的中英文版本；
+- 修改用户可见行为时检查 `installation.md`、`getting-started.md`、`ui-guide.md`、`configuration.md`、`operations.md` 和 `compatibility.md`（受支持的 DSH 版本在此说明）的中英文版本；
 - 命令、配置键、路径和代码符号在两种语言中必须一致；
 - Runtime、Documents 和 Memory Space registry 的格式变更不得静默发生，必须提供旧格式处理和损坏输入测试；
 - 不得把用户偏好发送到长期 Memory Space，也不得在测试或文档示例中使用真实私有数据。
@@ -82,6 +86,7 @@ fix(client): honor trusted remote management grant
 
 ## PR 规则
 
+- 每个 PR 聚焦单一明确目标并保持清晰的改动边界；只要改动了已发布包的源码或导出输入，必须附带对应的 `.changeset/*.md`（可用 `node scripts/check-release-intent.mjs` 本地校验）；
 - 保持双语 [PR 模板](.github/pull_request_template.md)完整，填写摘要、背景、涉及区域、类型、最新代码确认、AI 披露、兼容和数据安全、本地验证与用户可见证据；
 - CI 和 PR 规则检查必须通过；失败时修正 PR 描述或实现，不要删除模板段落；
 - 已被更完整方案取代、基于过时设计或无法安全升级的 PR 会被关闭并说明原因；

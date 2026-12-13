@@ -3,6 +3,7 @@ import type { ComposableMemoryTurn } from '../core/turns.ts'
 import type { DelegatedMemoryView } from './agent-memory-turn.ts'
 import type { HostAgent } from './dsh.ts'
 import { agentScope, type MnemonAgentRuntimeSource, type MnemonRuntimeGraph } from './runtime.ts'
+import { assertAgentMemoryIncluded } from './workspace-exclusion.ts'
 
 interface MemoryExecution {
   readonly graph: MnemonRuntimeGraph
@@ -20,17 +21,16 @@ interface ExecutionSlot {
   close(): void
 }
 
-/** One Host owner pairs each Core turn with its runtime binding. */
 export class MemoryExecutions {
   private readonly slots = new Map<string, ExecutionSlot>()
   private readonly pending = new Set<ExecutionSlot>()
   private closed = false
 
-  constructor(private readonly runtime: Pick<MnemonAgentRuntimeSource, 'forAgent' | 'bindAgentRuntime'>) {}
+  constructor(private readonly runtime: Pick<MnemonAgentRuntimeSource, 'forAgent' | 'bindAgentRuntime' | 'memoryParticipation'>) {}
 
-  async turn(agent: HostAgent, turn: number, signal: AbortSignal, delegation?: DelegatedMemoryView): Promise<MemoryExecution> {
+  async turn(agent: HostAgent, turn: number, signal: AbortSignal, delegation?: DelegatedMemoryView, independent = false): Promise<MemoryExecution> {
     signal.throwIfAborted()
-    const slot = this.open(agent, 'turn', `${agent.id}:${turn}`, 'agent.root-turn', delegation)
+    const slot = this.open(agent, 'turn', `${agent.id}:${turn}`, 'agent.root-turn', delegation, independent)
     const abort = () => slot.controller.abort(signal.reason)
     signal.addEventListener('abort', abort, { once: true })
     try {
@@ -45,6 +45,7 @@ export class MemoryExecutions {
   }
 
   async workflow(agent: HostAgent, operation: string, signal: AbortSignal): Promise<MemoryExecution & { signal: AbortSignal }> {
+    assertAgentMemoryIncluded(this.runtime, agent)
     this.assertOpen()
     signal.throwIfAborted()
     let slot = this.slots.get(agent.id)
@@ -52,7 +53,6 @@ export class MemoryExecutions {
     if (slot === undefined) {
       const graph = this.runtime.forAgent(agent)
       const context = graph.composableTurns.activeTurn(agent.id)
-      // A directly pinned/delegated turn remains owned by its caller.
       if (!this.slots.has(agent.id) && context !== undefined) return { graph, context, signal, release() {} }
       slot = this.open(agent, 'workflow', 'workflow:' + randomUUID(), 'agent.' + operation)
     }
@@ -91,7 +91,8 @@ export class MemoryExecutions {
     }
   }
 
-  private open(agent: HostAgent, kind: ExecutionSlot['kind'], turnId: string, purpose: string, delegation?: DelegatedMemoryView): ExecutionSlot {
+  private open(agent: HostAgent, kind: ExecutionSlot['kind'], turnId: string, purpose: string, delegation?: DelegatedMemoryView, independent = false): ExecutionSlot {
+    assertAgentMemoryIncluded(this.runtime, agent)
     this.assertOpen()
     const previous = this.slots.get(agent.id)
     const done = deferred<void>()
@@ -110,16 +111,16 @@ export class MemoryExecutions {
         slot.closing = true
         slot.controller.abort(new Error('memory execution ended'))
         if (execution !== undefined) { try { execution.release() } finally { finish() } }
-        // Preparation owns cleanup until it actually settles, even after abort.
       },
     }
     this.slots.set(agent.id, slot)
     this.pending.add(slot)
     void (async () => {
       await previous?.done
+      assertAgentMemoryIncluded(this.runtime, agent)
       slot.controller.signal.throwIfAborted()
       this.assertOpen()
-      const graph = delegation?.graph ?? this.runtime.forAgent(agent)
+      const graph = delegation?.graph ?? (independent ? this.runtime.forAgent(agent, { independent: true }) : this.runtime.forAgent(agent))
       const manager = graph.composableTurns
       const scope = delegation === undefined ? agentScope(agent, graph.config)
         : { ...delegation.scope, sessionId: agent.id, agentId: agent.id }
@@ -138,7 +139,6 @@ export class MemoryExecutions {
         return execution
       } catch (error) { release(); throw error }
     })().then(ready.resolve, error => { finish(); ready.reject(error) })
-    // A queued slot can outlive a canceled caller while its predecessor drains.
     void slot.ready.catch(() => {})
     return slot
   }

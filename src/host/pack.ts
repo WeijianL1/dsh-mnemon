@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import {
+  chmodSync,
   closeSync,
   copyFileSync,
   existsSync,
@@ -14,16 +15,33 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { basename, dirname, join, resolve, sep } from 'node:path'
-import { homedir } from 'node:os'
-import { strFromU8, strToU8, unzipSync, zipSync, type Unzipped, type Zippable } from 'fflate'
-import type { ResolvedConfig } from './config.ts'
-import { DOCUMENTS_ACTIVE_LIMIT_BYTES, DOCUMENTS_VERSION, type DocumentRecord } from 'dsh-mnemon-source-documents/contracts'
-import { RUNTIME_ENTRY_DELIMITER, RUNTIME_MEMORY_LIMITS, RUNTIME_MEMORY_VERSION, type RuntimeMemoryEntry, type RuntimeMemoryLimits, type RuntimeMemoryTarget } from 'dsh-mnemon-source-runtime/contracts'
-import { createStorageRoot, type StorageRoot } from './storage-root.ts'
-import { MNEMON_PACK_COMPONENTS, type MnemonPackComponent, type MnemonPackComponentSummary, type MnemonPackExport, type MnemonPackImportMode, type MnemonPackImportResult, type MnemonPackManifest, type MnemonPackPreview, type MnemonPackScope, type MnemonPackTarget } from "./protocol.ts"
+import { basename, dirname, join, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { strToU8, unzipSync, zipSync, type Unzipped, type Zippable } from 'fflate'
+import { createStorageRoot, type ResolvedConfig, type StorageRoot } from './config/index.ts'
+import { writeAtomicFileSync } from './fs-atomic.ts'
+import {
+  DOCUMENTS_ACTIVE_LIMIT_BYTES, DOCUMENTS_DIRECTORY, DOCUMENTS_INDEX_FILE, DOCUMENTS_LOCK_FILE, DOCUMENTS_LOCK_STALE_MS, DOCUMENT_FILENAME_PATTERN,
+  parseDocumentIndex, type DocumentIndex, type DocumentRecord,
+} from 'dsh-mnemon-source-documents/contracts'
+import {
+  MEMORY_SPACE_DATABASE_FILE, MEMORY_SPACE_ID_PATTERN, MEMORY_SPACE_NAME_MAX_LENGTH, MEMORY_SPACE_REGISTRY_FILE, MEMORY_SPACES_DIRECTORY, MNEMON_ACTIVE_STORE_FILE,
+  parseMemorySpaceRegistry, type MemorySpaceRegistryEntry, type MemorySpaceRegistryFile,
+} from 'dsh-mnemon-source-memory-spaces/contracts'
+import { MemorySpaceIdentity } from 'dsh-mnemon-source-memory-spaces/space-identity'
+import {
+  RUNTIME_ARCHIVE_DIRECTORY, RUNTIME_DIRECTORY, RUNTIME_ENTRY_MAX_BYTES, RUNTIME_LOCK_FILE, RUNTIME_LOCK_STALE_MS, RUNTIME_MEMORIES_FILE,
+  RUNTIME_MEMORY_LIMITS, RUNTIME_MEMORY_VERSION, RUNTIME_PROJECTION_FILES,
+  parseRuntimeBranches, runtimeProjection, assertRuntimePinnedBudget, type RuntimeMemoryEntry, type RuntimeMemoryLimits, type RuntimeMemoryTarget,
+} from 'dsh-mnemon-source-runtime/contracts'
+import { MNEMON_PACK_COMPONENTS, type MnemonEntryOrigin, type MnemonMachineIdentity, type MnemonPackComponent, type MnemonPackComponentSummary, type MnemonPackExport, type MnemonPackImportMode, type MnemonPackImportResult, type MnemonPackManifest, type MnemonPackPreview, type MnemonPackScope, type MnemonPackTarget, type MnemonRuntimeMergeReport, type MnemonTombstone, type MnemonTombstoneFile } from "./protocol.ts"
+import { MnemonMachineStore } from './machine-identity.ts'
+import { pluginPackageVersion } from './version-updates.ts'
 
 export type { MnemonPackComponent, MnemonPackComponentSummary, MnemonPackExport, MnemonPackImportMode, MnemonPackImportResult, MnemonPackManifest, MnemonPackPreview, MnemonPackScope } from "./protocol.ts"
+
+export type { StoredRuntimeEntry, RuntimeFile, DocumentIndex, TombstoneIndex }
+export { createTombstoneIndex, entryKey, entryTombstoneKey, tombstoneCovers, tombstoneCoversTimestamp, tombstoneKey }
 
 export const MNEMON_PACK_FORMAT = 'mnemonpack'
 export const MNEMON_PACK_VERSION = 1
@@ -36,9 +54,22 @@ const MAX_FILES = 4096
 const LOCK_TIMEOUT_MS = 5_000
 const LOCK_STALE_MS = 30_000
 const LOCK_RETRY_MS = 20
-const COMPONENT_DIRECTORIES = { runtime: 'runtime', documents: 'documents', 'memory-spaces': 'data' } as const
+const COMPONENT_DIRECTORIES = { runtime: RUNTIME_DIRECTORY, documents: DOCUMENTS_DIRECTORY, 'memory-spaces': MEMORY_SPACES_DIRECTORY } as const
+export const RUNTIME_MEMORIES_PATH = `payload/${RUNTIME_DIRECTORY}/${RUNTIME_MEMORIES_FILE}`
+const RUNTIME_PROJECTION_PATHS = {
+  user: `payload/${RUNTIME_DIRECTORY}/${RUNTIME_PROJECTION_FILES.user}`,
+  memory: `payload/${RUNTIME_DIRECTORY}/${RUNTIME_PROJECTION_FILES.memory}`,
+} as const satisfies Record<RuntimeMemoryTarget, string>
+export const DOCUMENTS_INDEX_PATH = `payload/${DOCUMENTS_DIRECTORY}/${DOCUMENTS_INDEX_FILE}`
+const MEMORY_SPACE_REGISTRY_PATH = `payload/${MEMORY_SPACES_DIRECTORY}/${MEMORY_SPACE_REGISTRY_FILE}`
+const STATE_TOMBSTONE_FILE = 'tombstones.json'
+const STATE_RUNTIME_INDEX_FILE = 'runtime-index.json'
 const COMPONENT_ORDER = MNEMON_PACK_COMPONENTS
-const BODY_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/
+const COMPONENT_SET = new Set<string>(COMPONENT_ORDER)
+const IMPORTANCE_RANK = { critical: 2, normal: 1, low: 0 } as const
+const DELIMITER_UTF8_BYTES = 4
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true })
+const CONTENT_HASH = /^[a-f0-9]{64}$/u
 const SQLITE_HEADER = Buffer.from('SQLite format 3\0', 'binary')
 
 interface ChecksumFile {
@@ -53,28 +84,11 @@ interface ParsedPack {
   manifest: MnemonPackManifest
 }
 
+type StoredRuntimeEntry = RuntimeMemoryEntry & { origin?: MnemonEntryOrigin }
+
 interface RuntimeFile {
   version: 1
-  entries: RuntimeMemoryEntry[]
-}
-
-interface DocumentIndex {
-  version: 1
-  documents: DocumentRecord[]
-}
-
-interface StoredBody {
-  id: string
-  name: string
-  description: string
-  active: boolean
-  createdAt: string
-  updatedAt: string
-}
-
-interface BodyRegistry {
-  version: 1
-  bodies: StoredBody[]
+  entries: StoredRuntimeEntry[]
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -83,7 +97,7 @@ function record(value: unknown): Record<string, unknown> | undefined {
 
 function utf8(bytes: Uint8Array, label: string): string {
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    return UTF8_DECODER.decode(bytes)
   } catch {
     throw new Error(`${label} is not valid UTF-8`)
   }
@@ -110,28 +124,40 @@ function safeArchivePath(path: string): void {
   if (parts.some(part => part === '' || part === '.' || part === '..')) throw new Error(`unsafe Pack entry path: ${JSON.stringify(path)}`)
 }
 
+export function payloadPrefix(component: MnemonPackComponent): string {
+  return `payload/${COMPONENT_DIRECTORIES[component]}/`
+}
+
+function payloadSegments(path: string, component: MnemonPackComponent): string[] | undefined {
+  const prefix = payloadPrefix(component)
+  return path.startsWith(prefix) ? path.slice(prefix.length).split('/') : undefined
+}
+
+function databasePayloadPath(id: string): string {
+  return `${payloadPrefix('memory-spaces')}${id}/${MEMORY_SPACE_DATABASE_FILE}`
+}
+
 function payloadComponent(path: string): MnemonPackComponent | undefined {
-  if (path.startsWith('payload/runtime/')) return 'runtime'
-  if (path.startsWith('payload/documents/')) return 'documents'
-  if (path.startsWith('payload/data/')) return 'memory-spaces'
-  return undefined
+  return COMPONENT_ORDER.find(component => path.startsWith(payloadPrefix(component)))
 }
 
 function allowedPayloadPath(path: string): boolean {
-  if (path === 'payload/runtime/memories.json' || path === 'payload/runtime/USER.md' || path === 'payload/runtime/MEMORY.md') return true
-  if (path === 'payload/documents/index.json') return true
-  if (/^payload\/documents\/(active|archived)\/[a-zA-Z0-9._-]+\.md$/u.test(path)) return true
-  if (path === 'payload/data/.dsh-memory-bodies.json') return true
-  return /^payload\/data\/[a-zA-Z0-9][a-zA-Z0-9_-]*\/mnemon\.db$/u.test(path)
+  if (path === RUNTIME_MEMORIES_PATH || path === RUNTIME_PROJECTION_PATHS.user || path === RUNTIME_PROJECTION_PATHS.memory) return true
+  if (path === DOCUMENTS_INDEX_PATH) return true
+  const document = payloadSegments(path, 'documents')
+  if (document?.length === 2 && (document[0] === 'active' || document[0] === 'archived') && DOCUMENT_FILENAME_PATTERN.test(document[1]!)) return true
+  if (path === MEMORY_SPACE_REGISTRY_PATH) return true
+  const space = payloadSegments(path, 'memory-spaces')
+  return space?.length === 2 && MEMORY_SPACE_ID_PATTERN.test(space[0]!) && space[1] === MEMORY_SPACE_DATABASE_FILE
 }
 
 function componentsForScope(scope: MnemonPackScope): MnemonPackComponent[] {
   if (scope === 'full') return [...COMPONENT_ORDER]
-  if (!COMPONENT_ORDER.includes(scope)) throw new Error('Mnemon Pack scope must be full, runtime, documents, or memory-spaces')
+  if (!COMPONENT_SET.has(scope)) throw new Error('Mnemon Pack scope must be full, runtime, documents, or memory-spaces')
   return [scope]
 }
 
-function parseManifest(value: unknown): MnemonPackManifest {
+export function parseManifest(value: unknown): MnemonPackManifest {
   const manifest = record(value)
   if (manifest?.format !== MNEMON_PACK_FORMAT || manifest.version !== MNEMON_PACK_VERSION) throw new Error('unsupported Mnemon Pack format or version')
   if (manifest.scope !== 'full' && !COMPONENT_ORDER.includes(manifest.scope as MnemonPackComponent)) throw new Error('Mnemon Pack scope is invalid')
@@ -166,9 +192,31 @@ function parseManifest(value: unknown): MnemonPackManifest {
   }
 }
 
+export function parseMachineIdentity(value: unknown): MnemonMachineIdentity | undefined {
+  if (value === undefined || value === null) return undefined
+  const machine = record(value)
+  if (typeof machine?.id !== 'string' || machine.id.trim() === '' || typeof machine.label !== 'string' || typeof machine.createdAt !== 'string') {
+    throw new Error('Mnemon Pack machine identity is invalid')
+  }
+  return { id: machine.id, label: machine.label, createdAt: machine.createdAt }
+}
+
+function parseEntryOrigin(value: unknown): MnemonEntryOrigin | undefined {
+  if (value === undefined || value === null) return undefined
+  const origin = record(value)
+  if (typeof origin?.machine !== 'string' || typeof origin.label !== 'string' || typeof origin.at !== 'string') return undefined
+  return { machine: origin.machine, label: origin.label, at: origin.at }
+}
+
+const BASE64_LINEAR_PATTERN = /^[A-Za-z0-9+/]*={0,2}$/
+
+function isBase64(value: string): boolean {
+  return value.length % 4 === 0 && BASE64_LINEAR_PATTERN.test(value)
+}
+
 function decodeArchive(base64: string): Buffer {
   if (typeof base64 !== 'string' || base64 === '' || base64.length > Math.ceil(MNEMON_PACK_MAX_ARCHIVE_BYTES / 3) * 4 + 4) throw new Error('Mnemon Pack archive is empty or too large')
-  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(base64)) throw new Error('Mnemon Pack payload is not valid base64')
+  if (!isBase64(base64)) throw new Error('Mnemon Pack payload is not valid base64')
   const bytes = Buffer.from(base64, 'base64')
   if (bytes.length === 0 || bytes.length > MNEMON_PACK_MAX_ARCHIVE_BYTES) throw new Error('Mnemon Pack archive is empty or too large')
   return bytes
@@ -207,136 +255,157 @@ function parseArchive(base64: string, runtimeLimits: RuntimeMemoryLimits = RUNTI
     const expected = checksumFiles[path]
     if (typeof expected !== 'string' || expected !== sha256(files[path]!)) throw new Error(`Mnemon Pack checksum mismatch: ${path}`)
   }
-  validatePackPayload(files, manifest.components, runtimeLimits)
-  const actualSummary = summaryFor(manifest.components, files, runtimeLimits)
+  const validatedItems = validatePackPayload(files, manifest.components, runtimeLimits)
+  const actualSummary = summaryFor(manifest.components, files, runtimeLimits, validatedItems)
   return { archiveBytes: archive.length, expandedBytes, files, manifest: { ...manifest, summary: actualSummary } }
 }
 
-function parseRuntime(value: unknown, limits: RuntimeMemoryLimits = RUNTIME_MEMORY_LIMITS): RuntimeFile {
+function targetUtf8Bytes(entries: readonly Pick<RuntimeMemoryEntry, 'target' | 'content'>[], target: RuntimeMemoryTarget): number {
+  let bytes = 0
+  let count = 0
+  for (const entry of entries) {
+    if (entry.target !== target) continue
+    if (count > 0) bytes += DELIMITER_UTF8_BYTES
+    bytes += Buffer.byteLength(entry.content, 'utf8')
+    count += 1
+  }
+  return bytes
+}
+
+export function parseRuntime(value: unknown, limits: RuntimeMemoryLimits = RUNTIME_MEMORY_LIMITS): RuntimeFile {
   const source = record(value)
   if (source?.version !== RUNTIME_MEMORY_VERSION || !Array.isArray(source.entries)) throw new Error('runtime memories.json is invalid')
+  const usedBytes: Record<RuntimeMemoryTarget, number> = { user: 0, memory: 0 }
+  const counts: Record<RuntimeMemoryTarget, number> = { user: 0, memory: 0 }
   const entries = source.entries.map((raw): RuntimeMemoryEntry => {
     const entry = record(raw)
-    if (typeof entry?.content !== 'string' || (entry.target !== 'memory' && entry.target !== 'user') || !['critical', 'normal', 'low'].includes(String(entry.importance))) {
+    if (typeof entry?.content !== 'string' || (entry.target !== 'memory' && entry.target !== 'user')
+      || typeof entry.importance !== 'string' || !Object.hasOwn(IMPORTANCE_RANK, entry.importance)) {
       throw new Error('runtime memories.json contains an invalid entry')
     }
     if (typeof entry.created_at !== 'string' || typeof entry.updated_at !== 'string') throw new Error('runtime memories.json contains invalid timestamps')
+    if (entry.pinned !== undefined && typeof entry.pinned !== 'boolean') throw new Error('runtime memories.json contains invalid pin state')
     const content = entry.content.trim().replace(/\s+/gu, ' ')
-    if (content === '' || content.includes('§') || Buffer.byteLength(content, 'utf8') > 8 * 1024) throw new Error('runtime memories.json contains invalid content')
-    return { content, target: entry.target, importance: entry.importance as RuntimeMemoryEntry['importance'], created_at: entry.created_at, updated_at: entry.updated_at }
+    const contentBytes = Buffer.byteLength(content, 'utf8')
+    if (content === '' || content.includes('§') || contentBytes > RUNTIME_ENTRY_MAX_BYTES) throw new Error('runtime memories.json contains invalid content')
+    if (counts[entry.target] > 0) usedBytes[entry.target] += DELIMITER_UTF8_BYTES
+    usedBytes[entry.target] += contentBytes
+    counts[entry.target] += 1
+    const branches = entry.target === 'memory' ? parseRuntimeBranches(entry.branches) : undefined
+    const origin = parseEntryOrigin(entry.origin)
+    return {
+      content, target: entry.target, importance: entry.importance as RuntimeMemoryEntry['importance'],
+      created_at: entry.created_at, updated_at: entry.updated_at,
+      ...(entry.pinned === undefined ? {} : { pinned: entry.pinned }),
+      ...(branches === undefined ? {} : { branches }),
+      ...(origin === undefined ? {} : { origin }),
+    }
   })
+  assertRuntimePinnedBudget(entries)
   for (const target of ['user', 'memory'] as const) {
-    const used = runtimeBytes(entries, target)
-    if (used > limits[target]) throw new Error(`runtime ${target} memory exceeds its ${limits[target]} byte limit`)
+    const used = usedBytes[target]
+    if (used > limits[target]) throw new Error(`runtime ${target} memory holds ${used} bytes and exceeds its ${limits[target]} byte limit`)
   }
   return { version: 1, entries }
 }
 
-function runtimeBytes(entries: RuntimeMemoryEntry[], target: RuntimeMemoryTarget): number {
-  return Buffer.byteLength(entries.filter(entry => entry.target === target).map(entry => entry.content).join(RUNTIME_ENTRY_DELIMITER), 'utf8')
+function emptyTombstones(): MnemonTombstoneFile {
+  return { version: 1, tombstones: [] }
 }
 
-function runtimeProjection(entries: RuntimeMemoryEntry[], target: RuntimeMemoryTarget): string {
-  const content = entries.filter(entry => entry.target === target).map(entry => entry.content).join(RUNTIME_ENTRY_DELIMITER)
-  return content === '' ? '' : `${content}\n`
-}
-
-function parseDocumentIndex(value: unknown): DocumentIndex {
-  const index = record(value)
-  if (index?.version !== DOCUMENTS_VERSION || !Array.isArray(index.documents)) throw new Error('Documents index.json is invalid')
-  const ids = new Set<string>()
-  const documents = index.documents.map((raw): DocumentRecord => {
-    const item = record(raw)
-    if (typeof item?.id !== 'string' || item.id.trim() === '' || ids.has(item.id)) throw new Error('Documents index contains an invalid or duplicate id')
-    if (typeof item.title !== 'string' || typeof item.description !== 'string' || (item.status !== 'active' && item.status !== 'archived')) throw new Error('Documents index contains an invalid record')
-    if (typeof item.filename !== 'string' || basename(item.filename) !== item.filename || !/^[a-zA-Z0-9._-]+\.md$/u.test(item.filename)) throw new Error('Documents index contains an unsafe filename')
-    if (typeof item.createdAt !== 'string' || typeof item.updatedAt !== 'string' || typeof item.lastAccessedAt !== 'string' || !Number.isSafeInteger(item.revision) || typeof item.contentHash !== 'string' || !Number.isSafeInteger(item.sizeBytes)) throw new Error('Documents index contains invalid metadata')
-    if (!Array.isArray(item.sourcePaths) || !Array.isArray(item.sessionIds) || !Array.isArray(item.memoryBodyIds)) throw new Error('Documents index contains invalid lists')
-    ids.add(item.id)
+export function parseTombstones(value: unknown): MnemonTombstoneFile {
+  const source = record(value)
+  if (source?.version !== 1 || !Array.isArray(source.tombstones)) throw new Error('runtime tombstones.json is invalid')
+  const tombstones = source.tombstones.map((raw): MnemonTombstone => {
+    const tombstone = record(raw)
+    if (tombstone?.target !== 'memory' && tombstone?.target !== 'user') throw new Error('runtime tombstones.json contains an invalid entry')
+    if (typeof tombstone.contentHash !== 'string' || !CONTENT_HASH.test(tombstone.contentHash) || typeof tombstone.deletedAt !== 'string') {
+      throw new Error('runtime tombstones.json contains an invalid entry')
+    }
     return {
-      id: item.id, title: item.title, description: item.description, status: item.status, filename: item.filename,
-      relativePath: `documents/${item.status}/${item.filename}`,
-      sourcePaths: item.sourcePaths.filter((entry): entry is string => typeof entry === 'string'),
-      sessionIds: item.sessionIds.filter((entry): entry is string => typeof entry === 'string'),
-      createdAt: item.createdAt, updatedAt: item.updatedAt, lastAccessedAt: item.lastAccessedAt,
-      revision: Number(item.revision), contentHash: item.contentHash, sizeBytes: Number(item.sizeBytes),
-      ...(typeof item.archivedAt === 'string' ? { archivedAt: item.archivedAt } : {}),
-      ...(typeof item.archiveSummary === 'string' ? { archiveSummary: item.archiveSummary } : {}),
-      memoryBodyIds: item.memoryBodyIds.filter((entry): entry is string => typeof entry === 'string'),
+      target: tombstone.target,
+      contentHash: tombstone.contentHash,
+      deletedAt: tombstone.deletedAt,
+      ...(typeof tombstone.machine === 'string' ? { machine: tombstone.machine } : {}),
     }
   })
-  return { version: 1, documents }
-}
-
-function parseRegistry(value: unknown): BodyRegistry {
-  const registry = record(value)
-  if (registry?.version !== 1 || !Array.isArray(registry.bodies)) throw new Error('Memory Space registry is invalid')
-  const ids = new Set<string>()
-  const bodies = registry.bodies.map((raw): StoredBody => {
-    const body = record(raw)
-    if (typeof body?.id !== 'string' || !BODY_ID.test(body.id) || ids.has(body.id)) throw new Error('Memory Space registry contains an invalid or duplicate id')
-    if (typeof body.name !== 'string' || body.name.trim() === '' || body.name.length > 100 || typeof body.description !== 'string' || body.description.length > 1000) throw new Error('Memory Space registry contains invalid metadata')
-    if (typeof body.createdAt !== 'string' || typeof body.updatedAt !== 'string') throw new Error('Memory Space registry contains invalid timestamps')
-    ids.add(body.id)
-    return { id: body.id, name: body.name, description: body.description, active: body.active === true, createdAt: body.createdAt, updatedAt: body.updatedAt }
-  })
-  return { version: 1, bodies }
+  return { version: 1, tombstones }
 }
 
 function validDatabase(bytes: Uint8Array, path: string): void {
-  if (bytes.length < 100 || !Buffer.from(bytes.subarray(0, SQLITE_HEADER.length)).equals(SQLITE_HEADER)) throw new Error(`${path} is not a SQLite mnemon.db`)
+  if (bytes.length < 100 || !Buffer.from(bytes.subarray(0, SQLITE_HEADER.length)).equals(SQLITE_HEADER)) throw new Error(`${path} is not a SQLite ${MEMORY_SPACE_DATABASE_FILE}`)
 }
 
-function validatePackPayload(files: Unzipped, components: MnemonPackComponent[], runtimeLimits: RuntimeMemoryLimits): void {
-  if (components.includes('runtime')) parseRuntime(json(files['payload/runtime/memories.json'] ?? new Uint8Array(), 'payload/runtime/memories.json'), runtimeLimits)
+function assertDocumentPayload(document: DocumentRecord, bytes: Uint8Array): void {
+  if (!CONTENT_HASH.test(document.contentHash)) throw new Error(`Documents index records a content hash that is not a sha256 digest for ${document.relativePath}`)
+  if (bytes.length !== document.sizeBytes) throw new Error(`Documents payload size does not match ${document.relativePath}`)
+  const markdown = utf8(bytes, `payload/${document.relativePath}`)
+  const frontmatterEnd = markdown.startsWith('---\n') ? markdown.indexOf('\n---\n', 4) : -1
+  if (frontmatterEnd < 0 || !markdown.slice(4, frontmatterEnd).split('\n').includes(`id: ${JSON.stringify(document.id)}`)) throw new Error(`Documents payload identity does not match ${document.relativePath}`)
+  const body = markdown.slice(frontmatterEnd + 5).trim()
+  if (sha256(body) !== document.contentHash) throw new Error(`Documents payload content hash does not match ${document.relativePath}`)
+}
+
+function validatePackPayload(
+  files: Record<string, Uint8Array>,
+  components: MnemonPackComponent[],
+  runtimeLimits: RuntimeMemoryLimits,
+): Partial<Record<MnemonPackComponent, number>> {
+  const items: Partial<Record<MnemonPackComponent, number>> = {}
+  if (components.includes('runtime')) {
+    items.runtime = parseRuntime(json(files[RUNTIME_MEMORIES_PATH] ?? new Uint8Array(), RUNTIME_MEMORIES_PATH), runtimeLimits).entries.length
+  }
   if (components.includes('documents')) {
-    const index = parseDocumentIndex(json(files['payload/documents/index.json'] ?? new Uint8Array(), 'payload/documents/index.json'))
+    const index = parseDocumentIndex(json(files[DOCUMENTS_INDEX_PATH] ?? new Uint8Array(), DOCUMENTS_INDEX_PATH))
     for (const document of index.documents) {
-      const path = `payload/${document.relativePath}`
-      const bytes = files[path]
+      const bytes = files[`payload/${document.relativePath}`]
       if (bytes === undefined) throw new Error(`Documents payload is missing ${document.relativePath}`)
-      if (bytes.length !== document.sizeBytes) throw new Error(`Documents payload size does not match ${document.relativePath}`)
-      const markdown = utf8(bytes, path)
-      const frontmatterEnd = markdown.startsWith('---\n') ? markdown.indexOf('\n---\n', 4) : -1
-      if (frontmatterEnd < 0 || !markdown.slice(4, frontmatterEnd).split('\n').includes(`id: ${JSON.stringify(document.id)}`)) throw new Error(`Documents payload identity does not match ${document.relativePath}`)
-      const body = markdown.slice(frontmatterEnd + 5).trim()
-      if (sha256(body) !== document.contentHash) throw new Error(`Documents payload content hash does not match ${document.relativePath}`)
+      assertDocumentPayload(document, bytes)
     }
+    items.documents = index.documents.length
   }
   if (components.includes('memory-spaces')) {
-    const registry = parseRegistry(json(files['payload/data/.dsh-memory-bodies.json'] ?? new Uint8Array(), 'payload/data/.dsh-memory-bodies.json'))
+    const registry = parseMemorySpaceRegistry(json(files[MEMORY_SPACE_REGISTRY_PATH] ?? new Uint8Array(), MEMORY_SPACE_REGISTRY_PATH))
     for (const body of registry.bodies) {
-      const path = `payload/data/${body.id}/mnemon.db`
+      const path = databasePayloadPath(body.id)
       const database = files[path]
-      if (database === undefined) throw new Error(`Memory Space payload is missing ${body.id}/mnemon.db`)
+      if (database === undefined) throw new Error(`Memory Space payload is missing ${body.id}/${MEMORY_SPACE_DATABASE_FILE}`)
       validDatabase(database, path)
     }
-    const databases = Object.keys(files).filter(path => /^payload\/data\/[^/]+\/mnemon\.db$/u.test(path))
-    if (databases.length !== registry.bodies.length) throw new Error('Memory Space registry does not match the database payload')
+    let databaseCount = 0
+    for (const path of Object.keys(files)) {
+      const segments = payloadSegments(path, 'memory-spaces')
+      if (segments?.length === 2 && segments[0] !== '' && segments[1] === MEMORY_SPACE_DATABASE_FILE) databaseCount += 1
+    }
+    if (databaseCount !== registry.bodies.length) throw new Error('Memory Space registry does not match the database payload')
+    items['memory-spaces'] = registry.bodies.length
   }
+  return items
 }
 
-function sleepSync(milliseconds: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds)
-}
-
-function acquireLock(path: string): () => void {
+function tryAcquireLockSync(path: string, staleMs: number): (() => void) | undefined {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-  const deadline = Date.now() + LOCK_TIMEOUT_MS
   let descriptor: number | undefined
-  while (descriptor === undefined) {
+  for (let attempt = 0; attempt < 2 && descriptor === undefined; attempt++) {
     try {
       descriptor = openSync(path, 'wx', 0o600)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      try { if (Date.now() - statSync(path).mtimeMs > LOCK_STALE_MS) rmSync(path, { force: true }) } catch {}
-      if (Date.now() >= deadline) throw new Error(`timed out waiting for Pack component lock: ${path}`)
-      sleepSync(LOCK_RETRY_MS)
+      if (attempt === 0) {
+        try {
+          if (Date.now() - statSync(path).mtimeMs > staleMs) {
+            rmSync(path, { force: true })
+            continue
+          }
+        } catch {}
+      }
+      return undefined
     }
   }
+  if (descriptor === undefined) return undefined
   const identity = fstatSync(descriptor)
+  closeSync(descriptor)
   return () => {
-    closeSync(descriptor!)
     try {
       const current = lstatSync(path)
       if (current.dev === identity.dev && current.ino === identity.ino) rmSync(path, { force: true })
@@ -344,16 +413,34 @@ function acquireLock(path: string): () => void {
   }
 }
 
-function withLocks<T>(root: string, components: MnemonPackComponent[], operation: () => T): T {
-  const paths = [join(root, '.dsh-pack.lock')]
-  if (components.includes('runtime')) paths.push(join(root, 'runtime', '.memories.lock'))
-  if (components.includes('documents')) paths.push(join(root, 'documents', '.index.lock'))
-  const releases: Array<() => void> = []
-  try {
-    for (const path of paths) releases.push(acquireLock(path))
-    return operation()
-  } finally {
-    for (const release of releases.reverse()) release()
+function sourceLocks(root: string, components: readonly MnemonPackComponent[]): Array<{ path: string; staleMs: number }> {
+  const locks: Array<{ path: string; staleMs: number }> = []
+  if (components.includes('runtime')) locks.push({ path: join(root, RUNTIME_DIRECTORY, RUNTIME_LOCK_FILE), staleMs: RUNTIME_LOCK_STALE_MS })
+  if (components.includes('documents')) locks.push({ path: join(root, DOCUMENTS_DIRECTORY, DOCUMENTS_LOCK_FILE), staleMs: DOCUMENTS_LOCK_STALE_MS })
+  return locks
+}
+
+async function withLocks<T>(root: string, components: MnemonPackComponent[], operation: () => T): Promise<T> {
+  const locks = [{ path: join(root, '.dsh-pack.lock'), staleMs: LOCK_STALE_MS }, ...sourceLocks(root, components)]
+  const deadline = Date.now() + LOCK_TIMEOUT_MS
+  while (true) {
+    const releases: Array<() => void> = []
+    let contendedPath: string | undefined
+    try {
+      for (const lock of locks) {
+        const release = tryAcquireLockSync(lock.path, lock.staleMs)
+        if (release === undefined) {
+          contendedPath = lock.path
+          break
+        }
+        releases.push(release)
+      }
+      if (contendedPath === undefined) return operation()
+    } finally {
+      for (const release of releases.reverse()) release()
+    }
+    if (Date.now() >= deadline) throw new Error(`timed out waiting for Pack component lock: ${contendedPath}`)
+    await delay(LOCK_RETRY_MS)
   }
 }
 
@@ -373,19 +460,106 @@ function emptyRuntime(): RuntimeFile {
 }
 
 function readCurrentRuntime(root: string, limits: RuntimeMemoryLimits = RUNTIME_MEMORY_LIMITS): RuntimeFile {
-  const path = join(root, 'runtime', 'memories.json')
+  const path = join(root, RUNTIME_DIRECTORY, RUNTIME_MEMORIES_FILE)
   return existsSync(path) ? parseRuntime(JSON.parse(readFileSync(path, 'utf8')) as unknown, limits) : emptyRuntime()
+}
+
+function keepRuntimeArchive(root: string, stagedRuntime: string): void {
+  const copy = (from: string, to: string): void => {
+    let stat
+    try { stat = lstatSync(from) } catch { return }
+    if (stat.isSymbolicLink()) return
+    if (stat.isFile()) {
+      copyFileSync(from, to)
+      chmodSync(to, 0o600)
+    } else if (stat.isDirectory()) {
+      mkdirSync(to, { recursive: true, mode: 0o700 })
+      for (const name of readdirSync(from)) copy(join(from, name), join(to, name))
+    }
+  }
+  copy(join(root, RUNTIME_DIRECTORY, RUNTIME_ARCHIVE_DIRECTORY), join(stagedRuntime, RUNTIME_ARCHIVE_DIRECTORY))
+}
+
+function archiveRuntimeOverflow(stagedRuntime: string, entries: RuntimeMemoryEntry[]): number {
+  if (entries.length === 0) return 0
+  const directory = join(stagedRuntime, RUNTIME_ARCHIVE_DIRECTORY, 'import-overflow')
+  mkdirSync(directory, { recursive: true, mode: 0o700 })
+  let added = 0
+  for (const entry of entries) {
+    const content = `${canonicalJson({ version: 1, entries: [entry] })}\n`
+    const path = join(directory, `${sha256(content)}.json`)
+    if (existsSync(path)) {
+      if (readFileSync(path, 'utf8') !== content) throw new Error('Runtime overflow archive content mismatch')
+      continue
+    }
+    writeFileSync(path, content, { mode: 0o600, flag: 'wx' })
+    added += 1
+  }
+  return added
+}
+
+function fitMergedRuntime(entries: RuntimeMemoryEntry[], limits: RuntimeMemoryLimits): { entries: RuntimeMemoryEntry[]; archived: RuntimeMemoryEntry[] } {
+  interface RankedMemoryEntry {
+    readonly entry: RuntimeMemoryEntry
+    readonly bytes: number
+    readonly key: string
+    readonly pinnedRank: number
+    readonly importanceRank: number
+  }
+  const ranked: RankedMemoryEntry[] = []
+  let pinnedBytes = 0
+  let pinnedCount = 0
+  let totalBytes = 0
+  for (const entry of entries) {
+    if (entry.target !== 'memory') continue
+    const bytes = Buffer.byteLength(entry.content, 'utf8')
+    if (ranked.length > 0) totalBytes += DELIMITER_UTF8_BYTES
+    totalBytes += bytes
+    if (entry.pinned === true) {
+      if (pinnedCount > 0) pinnedBytes += DELIMITER_UTF8_BYTES
+      pinnedBytes += bytes
+      pinnedCount += 1
+    }
+    ranked.push({
+      entry,
+      bytes,
+      key: entryKey(entry),
+      pinnedRank: entry.pinned === true ? 1 : 0,
+      importanceRank: IMPORTANCE_RANK[entry.importance],
+    })
+  }
+  if (pinnedBytes > limits.memory) throw new Error('Pinned runtime entries exceed the merge capacity. Unpin entries or increase the capacity; no data was changed.')
+  if (totalBytes <= limits.memory) return { entries, archived: [] }
+  const compare = (left: string, right: string): number => left < right ? -1 : left > right ? 1 : 0
+  ranked.sort((left, right) =>
+    right.pinnedRank - left.pinnedRank
+    || right.importanceRank - left.importanceRank
+    || compare(right.entry.updated_at, left.entry.updated_at)
+    || compare(left.key, right.key))
+  const selected = new Set<RuntimeMemoryEntry>()
+  const archived: RuntimeMemoryEntry[] = []
+  let keptBytes = 0
+  for (const item of ranked) {
+    const candidateBytes = selected.size === 0 ? item.bytes : keptBytes + DELIMITER_UTF8_BYTES + item.bytes
+    if (candidateBytes <= limits.memory) {
+      selected.add(item.entry)
+      keptBytes = candidateBytes
+    } else {
+      archived.push(item.entry)
+    }
+  }
+  return { entries: entries.filter(entry => entry.target === 'user' || selected.has(entry)), archived }
 }
 
 function writeRuntime(directory: string, file: RuntimeFile): void {
   mkdirSync(directory, { recursive: true, mode: 0o700 })
-  writeFileSync(join(directory, 'memories.json'), `${JSON.stringify(file, null, 2)}\n`, { mode: 0o600 })
-  writeFileSync(join(directory, 'USER.md'), runtimeProjection(file.entries, 'user'), { mode: 0o600 })
-  writeFileSync(join(directory, 'MEMORY.md'), runtimeProjection(file.entries, 'memory'), { mode: 0o600 })
+  writeFileSync(join(directory, RUNTIME_MEMORIES_FILE), `${JSON.stringify(file, null, 2)}\n`, { mode: 0o600 })
+  writeFileSync(join(directory, RUNTIME_PROJECTION_FILES.user), runtimeProjection(file.entries, 'user'), { mode: 0o600 })
+  writeFileSync(join(directory, RUNTIME_PROJECTION_FILES.memory), runtimeProjection(file.entries, 'memory'), { mode: 0o600 })
 }
 
 function readCurrentDocuments(root: string): { index: DocumentIndex; files: Map<string, Uint8Array> } {
-  const indexPath = join(root, 'documents', 'index.json')
+  const indexPath = join(root, DOCUMENTS_DIRECTORY, DOCUMENTS_INDEX_FILE)
   const index = existsSync(indexPath) ? parseDocumentIndex(JSON.parse(readFileSync(indexPath, 'utf8')) as unknown) : { version: 1 as const, documents: [] }
   const files = new Map<string, Uint8Array>()
   for (const document of index.documents) {
@@ -404,11 +578,11 @@ function writeDocuments(directory: string, index: DocumentIndex, files: Map<stri
     if (bytes === undefined) throw new Error(`Documents staging is missing ${document.id}`)
     writeFileSync(join(directory, document.status, document.filename), bytes, { mode: 0o600 })
   }
-  writeFileSync(join(directory, 'index.json'), `${JSON.stringify(index, null, 2)}\n`, { mode: 0o600 })
+  writeFileSync(join(directory, DOCUMENTS_INDEX_FILE), `${JSON.stringify(index, null, 2)}\n`, { mode: 0o600 })
 }
 
 function archiveDocuments(pack: ParsedPack): { index: DocumentIndex; files: Map<string, Uint8Array> } {
-  const index = parseDocumentIndex(json(pack.files['payload/documents/index.json']!, 'payload/documents/index.json'))
+  const index = parseDocumentIndex(json(pack.files[DOCUMENTS_INDEX_PATH]!, DOCUMENTS_INDEX_PATH))
   return { index, files: new Map(index.documents.map(document => [document.id, pack.files[`payload/${document.relativePath}`]!])) }
 }
 
@@ -418,25 +592,25 @@ function remapDocument(document: DocumentRecord, bytes: Uint8Array, id: string):
   const markdown = utf8(bytes, document.filename).replace(/^id:\s*.*$/mu, `id: ${JSON.stringify(id)}`)
   const output = strToU8(markdown)
   return {
-    document: { ...document, id, filename, relativePath: `documents/${document.status}/${filename}`, sizeBytes: output.length },
+    document: { ...document, id, filename, relativePath: `${DOCUMENTS_DIRECTORY}/${document.status}/${filename}`, sizeBytes: output.length },
     bytes: output,
   }
 }
 
-function readCurrentRegistry(root: string): { registry: BodyRegistry; databases: Map<string, Uint8Array> } {
-  const data = join(root, 'data')
+function readCurrentRegistry(root: string): { registry: MemorySpaceRegistryFile; databases: Map<string, Uint8Array> } {
+  const data = join(root, MEMORY_SPACES_DIRECTORY)
   if (!existsSync(data)) return { registry: { version: 1, bodies: [] }, databases: new Map() }
-  const discovered = readdirSync(data, { withFileTypes: true }).filter(entry => entry.isDirectory() && BODY_ID.test(entry.name) && existsSync(join(data, entry.name, 'mnemon.db'))).map(entry => entry.name)
-  const registryPath = join(data, '.dsh-memory-bodies.json')
-  const existing = existsSync(registryPath) ? parseRegistry(JSON.parse(readFileSync(registryPath, 'utf8')) as unknown) : { version: 1 as const, bodies: [] }
+  const discovered = readdirSync(data, { withFileTypes: true }).filter(entry => entry.isDirectory() && MEMORY_SPACE_ID_PATTERN.test(entry.name) && existsSync(join(data, entry.name, MEMORY_SPACE_DATABASE_FILE))).map(entry => entry.name)
+  const registryPath = join(data, MEMORY_SPACE_REGISTRY_FILE)
+  const existing = existsSync(registryPath) ? parseMemorySpaceRegistry(JSON.parse(readFileSync(registryPath, 'utf8')) as unknown) : { version: 1 as const, bodies: [] }
   const byId = new Map(existing.bodies.map(body => [body.id, body]))
   const timestamp = new Date().toISOString()
   const bodies = discovered.map(id => byId.get(id) ?? { id, name: id, description: 'Existing Mnemon Store discovered on disk.', active: false, createdAt: timestamp, updatedAt: timestamp })
   const databases = new Map<string, Uint8Array>()
   for (const body of bodies) {
-    const path = join(data, body.id, 'mnemon.db')
+    const path = join(data, body.id, MEMORY_SPACE_DATABASE_FILE)
     const wal = `${path}-wal`
-    if (existsSync(wal) && statSync(wal).size > 0) throw new Error(`Memory Space ${body.id} is busy (mnemon.db-wal is not checkpointed); retry after writes settle`)
+    if (existsSync(wal) && statSync(wal).size > 0) throw new Error(`Memory Space ${body.id} is busy (${MEMORY_SPACE_DATABASE_FILE}-wal is not checkpointed); retry after writes settle`)
     const bytes = sourceBytes(path)
     validDatabase(bytes, path)
     databases.set(body.id, bytes)
@@ -444,117 +618,439 @@ function readCurrentRegistry(root: string): { registry: BodyRegistry; databases:
   return { registry: { version: 1, bodies }, databases }
 }
 
-function archiveRegistry(pack: ParsedPack): { registry: BodyRegistry; databases: Map<string, Uint8Array> } {
-  const registry = parseRegistry(json(pack.files['payload/data/.dsh-memory-bodies.json']!, 'payload/data/.dsh-memory-bodies.json'))
-  return { registry, databases: new Map(registry.bodies.map(body => [body.id, pack.files[`payload/data/${body.id}/mnemon.db`]!])) }
+function archiveRegistry(pack: ParsedPack): { registry: MemorySpaceRegistryFile; databases: Map<string, Uint8Array> } {
+  const registry = parseMemorySpaceRegistry(json(pack.files[MEMORY_SPACE_REGISTRY_PATH]!, MEMORY_SPACE_REGISTRY_PATH))
+  return { registry, databases: new Map(registry.bodies.map(body => [body.id, pack.files[databasePayloadPath(body.id)]!])) }
 }
 
-function writeRegistry(directory: string, registry: BodyRegistry, databases: Map<string, Uint8Array>): void {
+function writeRegistry(directory: string, registry: MemorySpaceRegistryFile, databases: Map<string, Uint8Array>): void {
   mkdirSync(directory, { recursive: true, mode: 0o700 })
   for (const body of registry.bodies) {
     const bytes = databases.get(body.id)
-    if (bytes === undefined) throw new Error(`Memory Space staging is missing ${body.id}/mnemon.db`)
+    if (bytes === undefined) throw new Error(`Memory Space staging is missing ${body.id}/${MEMORY_SPACE_DATABASE_FILE}`)
     const bodyDirectory = join(directory, body.id)
     mkdirSync(bodyDirectory, { recursive: true, mode: 0o700 })
-    writeFileSync(join(bodyDirectory, 'mnemon.db'), bytes, { mode: 0o600 })
+    writeFileSync(join(bodyDirectory, MEMORY_SPACE_DATABASE_FILE), bytes, { mode: 0o600 })
   }
-  writeFileSync(join(directory, '.dsh-memory-bodies.json'), `${JSON.stringify(registry, null, 2)}\n`, { mode: 0o600 })
+  writeFileSync(join(directory, MEMORY_SPACE_REGISTRY_FILE), `${JSON.stringify(registry, null, 2)}\n`, { mode: 0o600 })
 }
 
 function componentItems(component: MnemonPackComponent, files: Record<string, Uint8Array>, runtimeLimits: RuntimeMemoryLimits = RUNTIME_MEMORY_LIMITS): number {
-  if (component === 'runtime') return parseRuntime(json(files['payload/runtime/memories.json']!, 'payload/runtime/memories.json'), runtimeLimits).entries.length
-  if (component === 'documents') return parseDocumentIndex(json(files['payload/documents/index.json']!, 'payload/documents/index.json')).documents.length
-  return parseRegistry(json(files['payload/data/.dsh-memory-bodies.json']!, 'payload/data/.dsh-memory-bodies.json')).bodies.length
+  if (component === 'runtime') return parseRuntime(json(files[RUNTIME_MEMORIES_PATH]!, RUNTIME_MEMORIES_PATH), runtimeLimits).entries.length
+  if (component === 'documents') return parseDocumentIndex(json(files[DOCUMENTS_INDEX_PATH]!, DOCUMENTS_INDEX_PATH)).documents.length
+  return parseMemorySpaceRegistry(json(files[MEMORY_SPACE_REGISTRY_PATH]!, MEMORY_SPACE_REGISTRY_PATH)).bodies.length
 }
 
-function summaryFor(components: MnemonPackComponent[], files: Record<string, Uint8Array>, runtimeLimits: RuntimeMemoryLimits = RUNTIME_MEMORY_LIMITS): MnemonPackComponentSummary[] {
-  return components.map(component => {
-    const prefix = `payload/${COMPONENT_DIRECTORIES[component]}/`
-    const entries = Object.entries(files).filter(([path]) => path.startsWith(prefix))
-    return { component, files: entries.length, bytes: entries.reduce((sum, [, value]) => sum + value.length, 0), items: componentItems(component, files, runtimeLimits) }
-  })
+function summaryFor(
+  components: MnemonPackComponent[],
+  files: Record<string, Uint8Array>,
+  runtimeLimits: RuntimeMemoryLimits = RUNTIME_MEMORY_LIMITS,
+  knownItems?: Partial<Record<MnemonPackComponent, number>>,
+): MnemonPackComponentSummary[] {
+  const fileCounts: Record<MnemonPackComponent, number> = { runtime: 0, documents: 0, 'memory-spaces': 0 }
+  const byteCounts: Record<MnemonPackComponent, number> = { runtime: 0, documents: 0, 'memory-spaces': 0 }
+  for (const [path, bytes] of Object.entries(files)) {
+    const component = payloadComponent(path)
+    if (component === undefined) continue
+    fileCounts[component] += 1
+    byteCounts[component] += bytes.length
+  }
+  return components.map(component => ({
+    component,
+    files: fileCounts[component],
+    bytes: byteCounts[component],
+    items: knownItems?.[component] ?? componentItems(component, files, runtimeLimits),
+  }))
 }
 
-function collectExport(root: string, components: MnemonPackComponent[], runtimeLimits: RuntimeMemoryLimits = RUNTIME_MEMORY_LIMITS): Record<string, Uint8Array> {
+function collectExport(
+  root: string,
+  components: MnemonPackComponent[],
+  runtimeLimits: RuntimeMemoryLimits = RUNTIME_MEMORY_LIMITS,
+  stamp?: { machine: MnemonMachineIdentity; at: string },
+): { files: Record<string, Uint8Array>; items: Partial<Record<MnemonPackComponent, number>> } {
   const files: Record<string, Uint8Array> = {}
+  const items: Partial<Record<MnemonPackComponent, number>> = {}
   if (components.includes('runtime')) {
     const runtime = readCurrentRuntime(root, runtimeLimits)
-    files['payload/runtime/memories.json'] = strToU8(`${JSON.stringify(runtime, null, 2)}\n`)
-    files['payload/runtime/USER.md'] = strToU8(runtimeProjection(runtime.entries, 'user'))
-    files['payload/runtime/MEMORY.md'] = strToU8(runtimeProjection(runtime.entries, 'memory'))
+    const entries = stamp === undefined ? runtime.entries : stampedEntries(runtime.entries, stamp.machine)
+    if (stamp !== undefined) advanceTombstones(root, runtime.entries, stamp.machine, stamp.at)
+    files[RUNTIME_MEMORIES_PATH] = strToU8(`${JSON.stringify({ ...runtime, entries }, null, 2)}\n`)
+    files[RUNTIME_PROJECTION_PATHS.user] = strToU8(runtimeProjection(entries, 'user'))
+    files[RUNTIME_PROJECTION_PATHS.memory] = strToU8(runtimeProjection(entries, 'memory'))
+    items.runtime = entries.length
   }
   if (components.includes('documents')) {
     const current = readCurrentDocuments(root)
-    files['payload/documents/index.json'] = strToU8(`${JSON.stringify(current.index, null, 2)}\n`)
+    files[DOCUMENTS_INDEX_PATH] = strToU8(`${JSON.stringify(current.index, null, 2)}\n`)
     for (const document of current.index.documents) files[`payload/${document.relativePath}`] = current.files.get(document.id)!
+    items.documents = current.index.documents.length
   }
   if (components.includes('memory-spaces')) {
     const current = readCurrentRegistry(root)
-    files['payload/data/.dsh-memory-bodies.json'] = strToU8(`${JSON.stringify(current.registry, null, 2)}\n`)
-    for (const body of current.registry.bodies) files[`payload/data/${body.id}/mnemon.db`] = current.databases.get(body.id)!
+    files[MEMORY_SPACE_REGISTRY_PATH] = strToU8(`${JSON.stringify(current.registry, null, 2)}\n`)
+    for (const body of current.registry.bodies) files[databasePayloadPath(body.id)] = current.databases.get(body.id)!
+    items['memory-spaces'] = current.registry.bodies.length
   }
-  return files
+  return { files, items }
 }
 
-function mergeRuntime(root: string, pack: ParsedPack, runtimeLimits: RuntimeMemoryLimits): RuntimeFile {
+function readCurrentTombstones(root: string): MnemonTombstoneFile {
+  const path = join(root, 'state', STATE_TOMBSTONE_FILE)
+  return existsSync(path) ? parseTombstones(JSON.parse(readFileSync(path, 'utf8')) as unknown) : emptyTombstones()
+}
+
+function writeTombstones(directory: string, file: MnemonTombstoneFile): void {
+  mkdirSync(directory, { recursive: true, mode: 0o700 })
+  writeFileSync(join(directory, STATE_TOMBSTONE_FILE), `${JSON.stringify(file, null, 2)}\n`, { mode: 0o600 })
+}
+
+interface RuntimeIndexFile {
+  version: 1
+  entries: Array<{ target: RuntimeMemoryTarget; contentHash: string }>
+}
+
+function emptyRuntimeIndex(): RuntimeIndexFile {
+  return { version: 1, entries: [] }
+}
+
+function parseRuntimeIndex(value: unknown): RuntimeIndexFile {
+  const source = record(value)
+  if (source?.version !== 1 || !Array.isArray(source.entries)) return emptyRuntimeIndex()
+  const entries: RuntimeIndexFile['entries'] = []
+  for (const raw of source.entries) {
+    const entry = record(raw)
+    if (entry?.target !== 'memory' && entry?.target !== 'user') continue
+    if (typeof entry.contentHash !== 'string' || !/^[a-f0-9]{64}$/u.test(entry.contentHash)) continue
+    entries.push({ target: entry.target, contentHash: entry.contentHash })
+  }
+  return { version: 1, entries }
+}
+
+function readRuntimeIndex(root: string): RuntimeIndexFile {
+  const path = join(root, 'state', STATE_RUNTIME_INDEX_FILE)
+  if (!existsSync(path)) return emptyRuntimeIndex()
+  try {
+    return parseRuntimeIndex(JSON.parse(readFileSync(path, 'utf8')) as unknown)
+  } catch {
+    return emptyRuntimeIndex()
+  }
+}
+
+function writeRuntimeIndex(directory: string, file: RuntimeIndexFile): void {
+  mkdirSync(directory, { recursive: true, mode: 0o700 })
+  writeFileSync(join(directory, STATE_RUNTIME_INDEX_FILE), `${JSON.stringify(file, null, 2)}\n`, { mode: 0o600 })
+}
+
+function deletedSince(root: string, entries: StoredRuntimeEntry[], machine: MnemonMachineIdentity, at: string): MnemonTombstone[] {
+  const present = new Set(entries.map(entry => `${entry.target}\0${tombstoneHash(entry)}`))
+  return readRuntimeIndex(root).entries
+    .filter(entry => !present.has(`${entry.target}\0${entry.contentHash}`))
+    .map(entry => ({ target: entry.target, contentHash: entry.contentHash, deletedAt: at, machine: machine.id }))
+}
+
+function advanceTombstones(root: string, entries: StoredRuntimeEntry[], machine: MnemonMachineIdentity, at: string): MnemonTombstoneFile {
+  const file = mergeTombstoneFiles(readCurrentTombstones(root), { version: 1, tombstones: deletedSince(root, entries, machine, at) })
+  writeTombstones(join(root, 'state'), file)
+  writeRuntimeIndex(join(root, 'state'), { version: 1, entries: entries.map(entry => ({ target: entry.target, contentHash: tombstoneHash(entry) })) })
+  return file
+}
+
+function entryKey(entry: { target: RuntimeMemoryTarget; content: string }): string {
+  return `${entry.target}\0${entry.content}`
+}
+
+function tombstoneHash(entry: { target: RuntimeMemoryTarget; content: string }): string {
+  return sha256(`${entry.target}\0${entry.content}`)
+}
+
+function entryTombstoneKey(entry: { target: RuntimeMemoryTarget; content: string }): string {
+  return `${entry.target}\0${tombstoneHash(entry)}`
+}
+
+function tombstoneKey(tombstone: MnemonTombstone): string {
+  return `${tombstone.target}\0${tombstone.contentHash}`
+}
+
+function tombstoneCoversTimestamp(deletedAtText: string, updatedAtText: string): boolean {
+  const deletedAt = Date.parse(deletedAtText)
+  const updatedAt = Date.parse(updatedAtText)
+  if (Number.isNaN(deletedAt) || Number.isNaN(updatedAt)) return deletedAtText >= updatedAtText
+  return deletedAt >= updatedAt
+}
+
+function tombstoneCovers(tombstone: MnemonTombstone, entry: StoredRuntimeEntry): boolean {
+  if (tombstone.target !== entry.target || tombstone.contentHash !== tombstoneHash(entry)) return false
+  return tombstoneCoversTimestamp(tombstone.deletedAt, entry.updated_at)
+}
+
+interface TombstoneIndex {
+  covers(entry: StoredRuntimeEntry): boolean
+  matching(entry: StoredRuntimeEntry): MnemonTombstone[]
+}
+
+function createTombstoneIndex(tombstones: readonly MnemonTombstone[]): TombstoneIndex {
+  const byKey = new Map<string, MnemonTombstone[]>()
+  for (const tombstone of tombstones) {
+    const key = tombstoneKey(tombstone)
+    const bucket = byKey.get(key)
+    if (bucket === undefined) byKey.set(key, [tombstone])
+    else bucket.push(tombstone)
+  }
+  return {
+    covers(entry) {
+      if (byKey.size === 0) return false
+      const bucket = byKey.get(entryTombstoneKey(entry))
+      return bucket !== undefined && bucket.some(tombstone => tombstoneCoversTimestamp(tombstone.deletedAt, entry.updated_at))
+    },
+    matching(entry) {
+      if (byKey.size === 0) return []
+      const bucket = byKey.get(entryTombstoneKey(entry))
+      return bucket === undefined ? [] : bucket.filter(tombstone => tombstoneCoversTimestamp(tombstone.deletedAt, entry.updated_at))
+    },
+  }
+}
+
+function stampedEntries(entries: StoredRuntimeEntry[], machine: MnemonMachineIdentity | undefined): StoredRuntimeEntry[] {
+  if (machine === undefined) return entries
+  return entries.map(entry => parseEntryOrigin(entry.origin) === undefined
+    ? { ...entry, origin: { machine: machine.id, label: machine.label, at: entry.updated_at } }
+    : entry)
+}
+
+type RuntimeMergeReport = MnemonRuntimeMergeReport
+
+function mergeRuntime(root: string, pack: ParsedPack, runtimeLimits: RuntimeMemoryLimits, options: { revive?: boolean; tombstones?: MnemonTombstoneFile } = {}): { runtime: RuntimeFile; report: RuntimeMergeReport; revived: MnemonTombstone[]; archived: RuntimeMemoryEntry[] } {
   const current = readCurrentRuntime(root, runtimeLimits)
-  const incoming = parseRuntime(json(pack.files['payload/runtime/memories.json']!, 'payload/runtime/memories.json'), runtimeLimits)
-  const keys = new Set(current.entries.map(entry => `${entry.target}\0${entry.content}`))
-  const entries = [...current.entries]
+  const incoming = parseRuntime(json(pack.files[RUNTIME_MEMORIES_PATH]!, RUNTIME_MEMORIES_PATH), runtimeLimits)
+  const tombstones = options.tombstones === undefined ? undefined : mergeTombstoneFiles(readCurrentTombstones(root), options.tombstones).tombstones
+  const tombstoneIndex = tombstones === undefined ? undefined : createTombstoneIndex(tombstones)
+  const entries = tombstoneIndex === undefined ? [...current.entries] : current.entries.filter(entry => !tombstoneIndex.covers(entry))
+  const entriesByKey = new Map<string, StoredRuntimeEntry>()
+  for (const entry of entries) entriesByKey.set(entryKey(entry), entry)
+  const report: RuntimeMergeReport = { added: 0, held: 0 }
+  const incomingKeys = new Set<string>()
+  const revivedSet = new Set<MnemonTombstone>()
+  const revived: MnemonTombstone[] = []
   for (const entry of incoming.entries) {
-    const key = `${entry.target}\0${entry.content}`
-    if (!keys.has(key)) { keys.add(key); entries.push(entry) }
+    const key = entryKey(entry)
+    const hidden = tombstoneIndex === undefined ? [] : tombstoneIndex.matching(entry)
+    if (hidden.length > 0) {
+      if (options.revive !== true) { report.held += 1; continue }
+      for (const tombstone of hidden) {
+        if (!revivedSet.has(tombstone)) {
+          revivedSet.add(tombstone)
+          revived.push(tombstone)
+        }
+      }
+    }
+    const existing = entriesByKey.get(key)
+    if (existing !== undefined) {
+      if (entry.pinned !== undefined && (existing.pinned === undefined || entry.updated_at > existing.updated_at)) {
+        existing.pinned = entry.pinned
+        if (entry.updated_at > existing.updated_at) existing.updated_at = entry.updated_at
+      }
+      continue
+    }
+    entriesByKey.set(key, entry)
+    entries.push(entry)
+    incomingKeys.add(key)
   }
-  return parseRuntime({ version: 1, entries }, runtimeLimits)
+  const fitted = fitMergedRuntime(entries, runtimeLimits)
+  assertRuntimePinnedBudget(fitted.entries)
+  for (const target of ['user', 'memory'] as const) {
+    const used = targetUtf8Bytes(fitted.entries, target)
+    if (used > runtimeLimits[target]) throw new Error(`runtime ${target} memory holds ${used} bytes and exceeds its ${runtimeLimits[target]} byte limit`)
+  }
+  let addedCount = 0
+  for (const entry of fitted.entries) {
+    if (incomingKeys.has(entryKey(entry))) addedCount += 1
+  }
+  report.added = addedCount
+  return {
+    runtime: { version: 1, entries: fitted.entries },
+    archived: fitted.archived,
+    report,
+    revived: revived.length === 0 ? [] : mergeTombstoneFiles({ version: 1, tombstones: revived }, { version: 1, tombstones: [] }).tombstones,
+  }
 }
 
-function mergeDocuments(root: string, pack: ParsedPack): { index: DocumentIndex; files: Map<string, Uint8Array> } {
+function mergeTombstoneFiles(current: MnemonTombstoneFile, incoming: MnemonTombstoneFile): MnemonTombstoneFile {
+  const byKey = new Map<string, MnemonTombstone>()
+  for (const tombstone of [...current.tombstones, ...incoming.tombstones]) {
+    const key = tombstoneKey(tombstone)
+    const existing = byKey.get(key)
+    if (existing === undefined || tombstone.deletedAt > existing.deletedAt) byKey.set(key, tombstone)
+  }
+  return { version: 1, tombstones: [...byKey.values()].sort((left, right) => left.deletedAt < right.deletedAt ? -1 : left.deletedAt > right.deletedAt ? 1 : 0) }
+}
+
+export function documentVersion(document: DocumentRecord): string {
+  const { lastAccessedAt: _read, ...fields } = document
+  return sha256(canonicalJson(fields))
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+  if (value !== null && typeof value === 'object') {
+    const fields = value as Record<string, unknown>
+    return `{${Object.keys(fields).filter(key => fields[key] !== undefined).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(fields[key])}`).join(',')}}`
+  }
+  return JSON.stringify(value) ?? 'null'
+}
+
+function sameDocument(left: DocumentRecord, right: DocumentRecord): boolean {
+  return left.contentHash === right.contentHash && left.title === right.title && left.description === right.description
+    && left.status === right.status && (left.archiveSummary ?? '') === (right.archiveSummary ?? '')
+}
+
+export function documentVersions(files: Readonly<Record<string, Uint8Array>>): Record<string, string> | undefined {
+  const bytes = files[DOCUMENTS_INDEX_PATH]
+  if (bytes === undefined) return undefined
+  try {
+    return Object.fromEntries(parseDocumentIndex(json(bytes, DOCUMENTS_INDEX_PATH)).documents.map(document => [document.id, documentVersion(document)]))
+  } catch {
+    return undefined
+  }
+}
+
+function mergeDocuments(root: string, pack: ParsedPack, base?: Readonly<Record<string, string>>): { index: DocumentIndex; files: Map<string, Uint8Array> } {
   const current = readCurrentDocuments(root)
   const incoming = archiveDocuments(pack)
-  const ids = new Map(current.index.documents.map(document => [document.id, document]))
-  for (const source of incoming.index.documents) {
-    const existing = ids.get(source.id)
-    if (existing !== undefined && existing.contentHash === source.contentHash) continue
-    let document = source
-    let bytes = incoming.files.get(source.id)!
-    if (existing !== undefined) {
-      const remapped = remapDocument(source, bytes, randomUUID())
-      document = remapped.document
-      bytes = remapped.bytes
+  const ids = new Map<string, DocumentRecord>()
+  const indexById = new Map<string, number>()
+  const byContentHash = new Map<string, Set<DocumentRecord>>()
+  const trackHash = (document: DocumentRecord): void => {
+    let bucket = byContentHash.get(document.contentHash)
+    if (bucket === undefined) {
+      bucket = new Set()
+      byContentHash.set(document.contentHash, bucket)
     }
+    bucket.add(document)
+  }
+  const untrackHash = (document: DocumentRecord): void => {
+    const bucket = byContentHash.get(document.contentHash)
+    if (bucket === undefined) return
+    bucket.delete(document)
+    if (bucket.size === 0) byContentHash.delete(document.contentHash)
+  }
+  for (let index = 0; index < current.index.documents.length; index += 1) {
+    const document = current.index.documents[index]!
+    ids.set(document.id, document)
+    indexById.set(document.id, index)
+    trackHash(document)
+  }
+  const add = (document: DocumentRecord, bytes: Uint8Array): void => {
+    indexById.set(document.id, current.index.documents.length)
     current.index.documents.push(document)
     current.files.set(document.id, bytes)
     ids.set(document.id, document)
+    trackHash(document)
   }
-  const activeBytes = current.index.documents.filter(document => document.status === 'active').reduce((sum, document) => sum + document.sizeBytes, 0)
+  const replaceAt = (at: number, previous: DocumentRecord, next: DocumentRecord): void => {
+    untrackHash(previous)
+    current.index.documents[at] = next
+    ids.set(next.id, next)
+    trackHash(next)
+  }
+  const hasSameDocument = (target: DocumentRecord): boolean => {
+    const bucket = byContentHash.get(target.contentHash)
+    if (bucket === undefined) return false
+    for (const candidate of bucket) {
+      if (sameDocument(candidate, target)) return true
+    }
+    return false
+  }
+  const copy = (source: DocumentRecord): void => {
+    const remapped = remapDocument(source, incoming.files.get(source.id)!, randomUUID())
+    add(remapped.document, remapped.bytes)
+  }
+  for (const source of incoming.index.documents) {
+    const existing = ids.get(source.id)
+    const recorded = existing !== undefined && base !== undefined && Object.hasOwn(base, source.id) ? base[source.id] : undefined
+    let sourceVersion: string | undefined
+    const versionOfSource = (): string => (sourceVersion ??= documentVersion(source))
+    const agreed = recorded !== undefined && versionOfSource() === recorded && source.revision > existing!.revision ? undefined : recorded
+    if (existing !== undefined && agreed !== undefined) {
+      if (versionOfSource() === agreed) continue
+      const at = indexById.get(existing.id)!
+      if (documentVersion(existing) !== agreed) {
+        const kept = { ...existing, revision: Math.max(existing.revision, source.revision) + 1 }
+        replaceAt(at, existing, kept)
+        if (!hasSameDocument(source)) copy(source)
+        continue
+      }
+      if (source.revision >= existing.revision) {
+        replaceAt(at, existing, source)
+        current.files.set(source.id, incoming.files.get(source.id)!)
+        continue
+      }
+    }
+    if (existing !== undefined && existing.contentHash === source.contentHash) continue
+    if (existing !== undefined && byContentHash.has(source.contentHash)) continue
+    if (existing !== undefined) copy(source)
+    else add(source, incoming.files.get(source.id)!)
+  }
+  let activeBytes = 0
+  for (const document of current.index.documents) {
+    if (document.status === 'active') activeBytes += document.sizeBytes
+  }
   if (activeBytes > DOCUMENTS_ACTIVE_LIMIT_BYTES) throw new Error(`merged Documents exceed the ${DOCUMENTS_ACTIVE_LIMIT_BYTES} byte active limit`)
   return current
 }
 
-function mergeRegistry(root: string, pack: ParsedPack): { registry: BodyRegistry; databases: Map<string, Uint8Array> } {
+function conflictSpaceName(source: MemorySpaceRegistryEntry): string {
+  const suffix = ` (import conflict ${createHash('sha256').update(source.id).digest('hex').slice(0, 8)})`
+  return source.name.slice(0, MEMORY_SPACE_NAME_MAX_LENGTH - suffix.length) + suffix
+}
+
+function mergeRegistry(root: string, pack: ParsedPack): { registry: MemorySpaceRegistryFile; databases: Map<string, Uint8Array> } {
   const current = readCurrentRegistry(root)
   const incoming = archiveRegistry(pack)
   const ids = new Set(current.registry.bodies.map(body => body.id))
-  for (const source of incoming.registry.bodies) {
-    let body = source
-    const sourceDb = incoming.databases.get(source.id)!
-    if (ids.has(source.id)) {
-      const currentDb = current.databases.get(source.id)!
-      if (sha256(currentDb) === sha256(sourceDb)) continue
-      const id = randomUUID()
-      body = { ...source, id, updatedAt: new Date().toISOString() }
+  const identity = new MemorySpaceIdentity(root)
+  try {
+    const covers = (outer: Uint8Array, inner: Uint8Array): boolean => identity.of(outer) === identity.of(inner) || identity.contains(outer, inner)
+    const held = (database: Uint8Array, accept: (body: MemorySpaceRegistryEntry) => boolean): boolean =>
+      current.registry.bodies.some(body => accept(body) && covers(current.databases.get(body.id)!, database))
+    const add = (body: MemorySpaceRegistryEntry, database: Uint8Array): void => {
+      ids.add(body.id)
+      current.registry.bodies.push(body)
+      current.databases.set(body.id, database)
     }
-    ids.add(body.id)
-    current.registry.bodies.push(body)
-    current.databases.set(body.id, sourceDb)
+    for (const source of incoming.registry.bodies) {
+      const sourceDb = incoming.databases.get(source.id)!
+      if (ids.has(source.id)) {
+        const localDb = current.databases.get(source.id)!
+        if (covers(localDb, sourceDb)) continue
+        const merged = identity.merge(localDb, sourceDb)
+        if (merged !== undefined) {
+          current.databases.set(source.id, merged)
+          continue
+        }
+        if (held(sourceDb, body => body.id !== source.id)) continue
+        const copy = current.registry.bodies.find(body => body.id !== source.id && (body.name === conflictSpaceName(source) || body.name === source.name)
+          && identity.contains(sourceDb, current.databases.get(body.id)!))
+        const advanced = copy === undefined ? undefined : identity.merge(current.databases.get(copy.id)!, sourceDb)
+        if (copy !== undefined && advanced !== undefined) {
+          current.databases.set(copy.id, advanced)
+          continue
+        }
+        add({ ...source, id: randomUUID(), name: conflictSpaceName(source), active: false, updatedAt: new Date().toISOString() }, sourceDb)
+      } else if (!held(sourceDb, body => body.name === source.name)) {
+        add(source, sourceDb)
+      }
+    }
+    return current
+  } finally {
+    identity.dispose()
   }
-  return current
 }
 
 function persistedStore(root: string): string {
   try {
-    const value = readFileSync(join(root, 'active'), 'utf8').trim()
-    if (BODY_ID.test(value)) return value
+    const value = readFileSync(join(root, MNEMON_ACTIVE_STORE_FILE), 'utf8').trim()
+    if (MEMORY_SPACE_ID_PATTERN.test(value)) return value
   } catch {}
   return 'default'
 }
@@ -567,35 +1063,53 @@ function reconcilePersistedStore(root: string): void {
   const replacement = ids.has('default')
     ? 'default'
     : current.filter(body => body.active).map(body => body.id).sort()[0] ?? [...ids].sort()[0] ?? 'default'
-  const temporary = join(root, `.active-${process.pid}-${randomUUID()}.tmp`)
-  try {
-    writeFileSync(temporary, `${replacement}\n`, { mode: 0o600 })
-    renameSync(temporary, join(root, 'active'))
-  } finally {
-    rmSync(temporary, { force: true })
-  }
+  writeAtomicFileSync(join(root, MNEMON_ACTIVE_STORE_FILE), `${replacement}\n`)
 }
 
-function stageImport(root: string, pack: ParsedPack, components: MnemonPackComponent[], mode: MnemonPackImportMode, runtimeLimits: RuntimeMemoryLimits): string {
+function stageImport(root: string, pack: ParsedPack, components: MnemonPackComponent[], mode: MnemonPackImportMode, runtimeLimits: RuntimeMemoryLimits, options: { revive?: boolean; tombstones?: MnemonTombstoneFile; documentsBase?: Readonly<Record<string, string>> } = {}): { staging: string; report: RuntimeMergeReport | undefined; revived: MnemonTombstone[] } {
   const staging = join(root, `.dsh-pack-stage-${randomUUID()}`)
   mkdirSync(staging, { recursive: true, mode: 0o700 })
   try {
+    let report: RuntimeMergeReport | undefined
+    let revived: MnemonTombstone[] = []
     if (components.includes('runtime')) {
-      const runtime = mode === 'merge' ? mergeRuntime(root, pack, runtimeLimits) : parseRuntime(json(pack.files['payload/runtime/memories.json']!, 'payload/runtime/memories.json'), runtimeLimits)
-      writeRuntime(join(staging, 'runtime'), runtime)
+      const merged = mode === 'merge' ? mergeRuntime(root, pack, runtimeLimits, options) : undefined
+      const runtime = merged === undefined ? parseRuntime(json(pack.files[RUNTIME_MEMORIES_PATH]!, RUNTIME_MEMORIES_PATH), runtimeLimits) : merged.runtime
+      writeRuntime(join(staging, RUNTIME_DIRECTORY), runtime)
+      if (options.tombstones !== undefined) {
+        const tombstones = mergeTombstoneFiles(readCurrentTombstones(root), options.tombstones)
+        if (merged === undefined) {
+          writeTombstones(join(staging, 'state'), tombstones)
+        } else {
+          report = merged.report
+          revived = merged.revived
+          const dropped = new Set(revived.map(tombstoneKey))
+          writeTombstones(join(staging, 'state'), dropped.size === 0 ? tombstones : { version: 1, tombstones: tombstones.tombstones.filter(tombstone => !dropped.has(tombstoneKey(tombstone))) })
+        }
+      } else if (merged !== undefined) {
+        report = merged.report
+        revived = merged.revived
+      }
+      keepRuntimeArchive(root, join(staging, RUNTIME_DIRECTORY))
+      if (merged !== undefined && merged.archived.length > 0) {
+        const archived = archiveRuntimeOverflow(join(staging, RUNTIME_DIRECTORY), merged.archived)
+        if (archived > 0) merged.report.archived = archived
+        const archivedKeys = new Set(merged.archived.map(entry => `${entry.target}\0${tombstoneHash(entry)}`))
+        writeRuntimeIndex(join(staging, 'state'), { version: 1, entries: readRuntimeIndex(root).entries.filter(entry => !archivedKeys.has(`${entry.target}\0${entry.contentHash}`)) })
+      }
     }
     if (components.includes('documents')) {
-      const documents = mode === 'merge' ? mergeDocuments(root, pack) : archiveDocuments(pack)
-      writeDocuments(join(staging, 'documents'), documents.index, documents.files)
+      const documents = mode === 'merge' ? mergeDocuments(root, pack, options.documentsBase) : archiveDocuments(pack)
+      writeDocuments(join(staging, DOCUMENTS_DIRECTORY), documents.index, documents.files)
     }
     if (components.includes('memory-spaces')) {
       const memory = mode === 'merge' ? mergeRegistry(root, pack) : archiveRegistry(pack)
       if (mode === 'replace' && readCurrentRegistry(root).registry.bodies.length > 0 && memory.registry.bodies.length === 0) {
         throw new Error('cannot replace the last Mnemon Store with an empty Memory Space set')
       }
-      writeRegistry(join(staging, 'data'), memory.registry, memory.databases)
+      writeRegistry(join(staging, MEMORY_SPACES_DIRECTORY), memory.registry, memory.databases)
     }
-    return staging
+    return { staging, report, revived }
   } catch (error) {
     rmSync(staging, { recursive: true, force: true })
     throw error
@@ -606,11 +1120,10 @@ function commitStaging(root: string, staging: string, components: MnemonPackComp
   const backup = join(root, `.dsh-pack-backup-${randomUUID()}`)
   mkdirSync(backup, { recursive: true, mode: 0o700 })
   const committed: Array<{ directory: string; hadPrevious: boolean }> = []
-  const replacementLocks = components.flatMap(component => component === 'runtime'
-    ? [join(staging, 'runtime', '.memories.lock')]
-    : component === 'documents' ? [join(staging, 'documents', '.index.lock')] : [])
-  const activePath = join(root, 'active')
+  const replacementLocks = sourceLocks(staging, components).map(lock => lock.path)
+  const activePath = join(root, MNEMON_ACTIVE_STORE_FILE)
   const previousActive = existsSync(activePath) ? readFileSync(activePath) : undefined
+  const stateSwaps: Array<{ file: string; hadPrevious: boolean }> = []
   try {
     for (const lock of replacementLocks) writeFileSync(lock, 'pack-import\n', { mode: 0o600 })
     for (const component of components) {
@@ -627,14 +1140,29 @@ function commitStaging(root: string, staging: string, components: MnemonPackComp
       }
       committed.push({ directory, hadPrevious })
     }
+    for (const file of [STATE_TOMBSTONE_FILE, STATE_RUNTIME_INDEX_FILE]) {
+      if (!components.includes('runtime') || !existsSync(join(staging, 'state', file))) continue
+      const directory = join(root, 'state')
+      mkdirSync(directory, { recursive: true, mode: 0o700 })
+      const target = join(directory, file)
+      const previous = join(backup, file)
+      const hadPrevious = existsSync(target)
+      if (hadPrevious) renameSync(target, previous)
+      stateSwaps.push({ file, hadPrevious })
+      renameSync(join(staging, 'state', file), target)
+    }
     if (components.includes('memory-spaces')) reconcilePersistedStore(root)
-    if (components.includes('runtime')) rmSync(join(root, 'runtime', '.memories.lock'), { force: true })
-    if (components.includes('documents')) rmSync(join(root, 'documents', '.index.lock'), { force: true })
+    for (const lock of sourceLocks(root, components)) rmSync(lock.path, { force: true })
   } catch (error) {
     for (const entry of committed.reverse()) {
       const target = join(root, entry.directory)
       rmSync(target, { recursive: true, force: true })
       if (entry.hadPrevious) renameSync(join(backup, entry.directory), target)
+    }
+    for (const entry of stateSwaps.reverse()) {
+      const target = join(root, 'state', entry.file)
+      rmSync(target, { force: true })
+      if (entry.hadPrevious) renameSync(join(backup, entry.file), target)
     }
     if (components.includes('memory-spaces')) {
       if (previousActive === undefined) rmSync(activePath, { force: true })
@@ -659,10 +1187,10 @@ function safeName(value: string | undefined): string | undefined {
   return name === '' ? undefined : name.slice(0, 160)
 }
 
-/** Native, checksummed import/export for the one currently effective Mnemon root. */
 export class MnemonPackManager {
   private readonly root: string
   private readonly runtimeLimits: RuntimeMemoryLimits
+  private readonly machine: MnemonMachineStore
 
   constructor(
     private readonly runner: StorageRoot,
@@ -671,27 +1199,48 @@ export class MnemonPackManager {
     private readonly now: () => Date = () => new Date(),
   ) {
     this.root = resolve(runner.effectiveDataDir())
+    this.machine = new MnemonMachineStore(runner)
     this.runtimeLimits = {
       memory: config.runtimeMemory.memoryLimitBytes,
       user: config.runtimeMemory.userLimitBytes,
     }
   }
 
+  identity(): MnemonMachineIdentity {
+    return this.machine.read()
+  }
+
+  tombstones(): MnemonTombstoneFile {
+    return readCurrentTombstones(this.root)
+  }
+
+  async recordDeletions(): Promise<void> {
+    return this.runner.withExclusive(async () => {
+      await new Promise<void>(resolveReady => setImmediate(resolveReady))
+      await withLocks(this.root, ['runtime'], () => {
+        const runtime = readCurrentRuntime(this.root, this.runtimeLimits)
+        advanceTombstones(this.root, runtime.entries, this.identity(), this.now().toISOString())
+      })
+    })
+  }
+
   target(): MnemonPackTarget {
     return { root: this.root, scope: this.config.storageScope, defaultRoot: resolve(createStorageRoot({ storageScope: 'global' }).effectiveDataDir()) }
   }
 
-  async exportPack(scope: MnemonPackScope): Promise<MnemonPackExport> {
+  async exportPack(scope: MnemonPackScope, options: { stamp?: boolean } = {}): Promise<MnemonPackExport> {
     const components = componentsForScope(scope)
     return this.runner.withExclusive(async () => {
       await new Promise<void>(resolveReady => setImmediate(resolveReady))
       return withLocks(this.root, components, () => {
-        const payload = collectExport(this.root, components, this.runtimeLimits)
         const exportedAt = this.now().toISOString()
-        const summary = summaryFor(components, payload, this.runtimeLimits)
+        const collected = collectExport(this.root, components, this.runtimeLimits, options.stamp === true ? { machine: this.identity(), at: exportedAt } : undefined)
+        const payload = collected.files
+        const items = options.stamp === true ? validatePackPayload(payload, components, this.runtimeLimits) : collected.items
+        const summary = summaryFor(components, payload, this.runtimeLimits, items)
         const manifest: MnemonPackManifest = {
           format: MNEMON_PACK_FORMAT, version: MNEMON_PACK_VERSION, scope, exportedAt,
-          source: { plugin: 'dsh-mnemon', pluginVersion: '0.1.0' }, components, summary,
+          source: { plugin: 'dsh-mnemon', pluginVersion: pluginPackageVersion() }, components, summary,
         }
         const checksums: ChecksumFile = { algorithm: 'sha256', files: Object.fromEntries(Object.entries(payload).map(([path, bytes]) => [path, sha256(bytes)])) }
         const entries: Zippable = {
@@ -699,8 +1248,6 @@ export class MnemonPackManager {
           'checksums.json': strToU8(`${JSON.stringify(checksums, null, 2)}\n`),
           ...payload,
         }
-        // fflate writes ZIP timestamps using local date fields. Pin those fields
-        // to keep the archive in range and byte-identical across timezones.
         const archive = zipSync(entries, { level: 6, mtime: new Date(1980, 0, 1) })
         if (archive.length > MNEMON_PACK_MAX_ARCHIVE_BYTES) throw new Error('exported Mnemon Pack exceeds the transport safety limit')
         const stamp = exportedAt.replace(/[:.]/gu, '-').replace('T', '_').replace('Z', '')
@@ -723,9 +1270,10 @@ export class MnemonPackManager {
     }
   }
 
-  async importPack(base64: string, options: { mode: MnemonPackImportMode; components?: MnemonPackComponent[] }): Promise<MnemonPackImportResult> {
+  async importPack(base64: string, options: { mode: MnemonPackImportMode; components?: MnemonPackComponent[]; revive?: boolean; tombstones?: MnemonTombstoneFile; documentsBase?: Readonly<Record<string, string>> }): Promise<MnemonPackImportResult> {
     const pack = parseArchive(base64, this.runtimeLimits)
     if (options.mode !== 'merge' && options.mode !== 'replace') throw new Error('Pack import mode must be merge or replace')
+    const tombstones = options.tombstones === undefined ? undefined : parseTombstones(options.tombstones)
     if (options.components !== undefined && (new Set(options.components).size !== options.components.length || options.components.some(component => !COMPONENT_ORDER.includes(component)))) {
       throw new Error('requested import components are invalid')
     }
@@ -734,13 +1282,14 @@ export class MnemonPackManager {
     return this.runner.withExclusive(async () => {
       await new Promise<void>(resolveReady => setImmediate(resolveReady))
       mkdirSync(this.root, { recursive: true, mode: 0o700 })
-      return withLocks(this.root, components, () => {
-        const staging = stageImport(this.root, pack, components, options.mode, this.runtimeLimits)
-        commitStaging(this.root, staging, components)
+      return withLocks(this.root, components, (): MnemonPackImportResult => {
+        const staged = stageImport(this.root, pack, components, options.mode, this.runtimeLimits, { ...options, ...(tombstones === undefined ? {} : { tombstones }) })
+        commitStaging(this.root, staged.staging, components)
         this.afterImport(components)
         return {
           imported: true, mode: options.mode, targetRoot: this.root, components,
           summary: pack.manifest.summary.filter(summary => components.includes(summary.component)),
+          ...(staged.report === undefined ? {} : { runtime: staged.report }),
         }
       })
     })

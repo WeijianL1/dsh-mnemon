@@ -1,4 +1,6 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type JSX, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type JSX, type ReactNode } from 'react'
+import { flushSync } from 'react-dom'
+import { Button, SegmentedTabs, Tag, type SegmentedTab } from '@deepseek-ai/dsh-client-ui-primitives'
 import {
   normalizeDisplayMode,
   type ClientConnectionHandle,
@@ -10,90 +12,126 @@ import {
 import type { MemoryPluginEntryView } from '../host/view-protocol.ts'
 import { MnemonClient } from './api.ts'
 import { isRemoteConnection } from './remote-rpc.ts'
-import { CompositionBoard, usePageTrail, type ComponentSettingsRenderer, type LayerSettings } from './CompositionBoard.tsx'
+import { CompositionBoard, compositionUnavailable, usePageTrail, type ComponentSettingsRenderer, type LayerSettings } from './CompositionBoard.tsx'
+import { subscribeComponentPage, takeComponentPageRequest } from './component-page-request.ts'
+import { entryByPackage } from './component-model.ts'
 import { componentCopy } from './component-copy.ts'
 import { useViewFeedback } from './view-feedback.tsx'
 import { SelectRow, ToggleRow } from './settings-controls.tsx'
 import { useLive, useScope, WriteFailure } from './settings-panel.tsx'
+import { TaskAgentModelRows, useTaskAgentModel } from './task-agent-model.tsx'
 import { useViewStore } from './view-store.ts'
 import css from './MnemonSettingsCard.module.css'
 import { isRecord } from './is-record.ts'
-import { translateZh, type MnemonTranslate } from './locales.ts'
+import { translateFor, type MnemonTranslate } from './locales.ts'
+import { useLocalePreference } from './page-kit.tsx'
 import { usePackTarget } from './MnemonPackSection.tsx'
 import { MnemonStorageSection } from './MnemonStorageSection.tsx'
+import type { MnemonDirectoryPicker } from './picker.ts'
 import type { MnemonChangeSignal } from './change-signal.ts'
+import type { MnemonComponentListSeat } from './component-list-seat.ts'
+import type { MnemonRowHeadSeat, RowHeadTargets } from './row-head.tsx'
+import type { MnemonSettingsTabSeat, SettingsTab } from './settings-tab-seat.ts'
+import { Heading } from './heading-level.tsx'
 
-/** How the page reaches the settings components contribute to their own pages. */
 export interface ComponentSettingsSource {
-  /** Whether a component registered settings, by package name. */
   has(packageName: string): boolean
-  /** Render them for one component's page. */
-  render(entry: MemoryPluginEntryView, page: { enabled: boolean; label: string; writable: boolean; language: string; sessionId?: string; workspace?: { id: string; label?: string } }): ReactNode
+  render(entry: MemoryPluginEntryView, page: { enabled: boolean; label: string; writable: boolean; language: string; sessionId?: string; workspace?: { id: string; label?: string }; section?: string }): ReactNode
 }
 
 export interface MnemonSettingsCardProps {
   scope: ClientSettingsScope<Config>
-  /** Separate live namespace; without it the interaction toggles use `scope`. */
   interactionScope?: ClientSettingsScope<InteractionConfig>
-  /** Loopback RPC used for whole-directory ZIP backup and restore. */
   connection?: ClientConnectionHandle
+  directoryPicker?: MnemonDirectoryPicker
   sessionId?: string
   workspaceId?: string
   workspaceLabel?: string
   t?: MnemonTranslate
-  /** Active DSH locale id for installed Strategies that bring their own text. */
   language?: string
-  /** Moves when a component is switched through DSH's plugin manager, for example on the Plugins page below. */
-  componentChanges?: Pick<MnemonChangeSignal, 'subscribe' | 'getSnapshot'>
-  /** The settings components contribute to their pages; without it a page shows what their declarations give. */
+  componentChanges?: Pick<MnemonChangeSignal, 'subscribe' | 'getSnapshot' | 'bump'>
   componentSettings?: ComponentSettingsSource
-  /** Show one component's page alone, by its package name, as DSH's row page for that component. */
   component?: string
+  componentList?: Pick<MnemonComponentListSeat, 'subscribe' | 'getSnapshot'>
+  rowHead?: MnemonRowHeadSeat
+  settingsTab?: MnemonSettingsTabSeat
 }
 
-const NO_CHANGE_SIGNAL: Pick<MnemonChangeSignal, 'subscribe' | 'getSnapshot'> = { subscribe: () => () => {}, getSnapshot: () => 0 }
+const NO_CHANGE_SIGNAL: Pick<MnemonChangeSignal, 'subscribe' | 'getSnapshot' | 'bump'> = { subscribe: () => () => {}, getSnapshot: () => 0, bump: () => {} }
+const NO_HEADS: ReadonlyMap<string, RowHeadTargets> = new Map()
+const NO_ROW_HEADS = { subscribe: () => () => {}, getSnapshot: () => NO_HEADS }
+const NO_COMPONENT_LIST: Pick<MnemonComponentListSeat, 'subscribe' | 'getSnapshot'> = { subscribe: () => () => {}, getSnapshot: () => undefined }
 
-/**
- * The dsh-mnemon configuration, shown on its bundle page under DSH Plugins:
- * the memory composition, then only what belongs to no component — where
- * memory lives and how the interface shows it. Each component's own settings
- * live on its page, which a component's name opens anywhere on this page.
- *
- * Switches and selectors apply when they change, as the composition's do.
- * Typed values wait for their group's Apply; the storage location waits too,
- * because it moves where every component reads and writes.
- */
-export function MnemonSettingsCard({ scope, interactionScope: suppliedInteractionScope, connection, sessionId, workspaceId, workspaceLabel, t = translateZh, language = 'zh', componentChanges = NO_CHANGE_SIGNAL, componentSettings, component }: MnemonSettingsCardProps): JSX.Element | null {
+function dataRelevantConfigKey(status: 'loading' | 'ready' | 'unavailable', value: Config | undefined): string {
+  if (status === 'loading') return 'loading'
+  if (status === 'unavailable') return 'unavailable'
+  const record = value as (Config & { memoryView?: unknown }) | undefined
+  return JSON.stringify([
+    record?.storageScope ?? null,
+    record?.dataDir ?? null,
+    record?.customPackId ?? null,
+    record?.customPacks ?? null,
+    record?.excludedWorkspaces ?? null,
+    record?.memoryTopology ?? null,
+    record?.memoryView ?? null,
+    record?.documents ?? null,
+  ])
+}
+
+export function MnemonSettingsCard({ scope, interactionScope: suppliedInteractionScope, connection, directoryPicker, sessionId, workspaceId, workspaceLabel, language = 'zh', t: translate, componentChanges = NO_CHANGE_SIGNAL, componentSettings, component, componentList = NO_COMPONENT_LIST, rowHead, settingsTab }: MnemonSettingsCardProps): JSX.Element | null {
+  const localePreference = useLocalePreference(language)
+  const t = translate ?? translateFor(localePreference)
   const interactionScope = suppliedInteractionScope ?? scope as unknown as ClientSettingsScope<InteractionConfig>
   const coreSnapshot = useScope(scope)
   const interactionSnapshot = useScope(interactionScope)
   const [targetRevision, setTargetRevision] = useState(0)
-  // A component switched below this configuration, on DSH's own list, changes the composition.
   const componentRevision = useSyncExternalStore(componentChanges.subscribe, componentChanges.getSnapshot, componentChanges.getSnapshot)
-  // Every term only grows, so the sum changes whenever any one does. The
-  // settings revision covers saves to the same Host entry from another page
-  // or window, which the View revision includes.
-  const dataRevision = targetRevision + componentRevision + (coreSnapshot.revision ?? 0)
-  const viewClient = useMemo(() => connection === undefined ? undefined : new MnemonClient(connection, sessionId, workspaceId), [connection, sessionId, workspaceId])
-  const view = useViewStore(viewClient, dataRevision)
+  const groupRowListed = useSyncExternalStore(componentList.subscribe, componentList.getSnapshot, componentList.getSnapshot) === true
+  const rowHeads = useSyncExternalStore(rowHead?.subscribe ?? NO_ROW_HEADS.subscribe, rowHead?.getSnapshot ?? NO_ROW_HEADS.getSnapshot, rowHead?.getSnapshot ?? NO_ROW_HEADS.getSnapshot)
+  const dataConfigKey = dataRelevantConfigKey(coreSnapshot.status, coreSnapshot.value)
+  const seenDataConfig = useRef({ key: dataConfigKey, revision: 0 })
+  if (seenDataConfig.current.key !== dataConfigKey) {
+    seenDataConfig.current = { key: dataConfigKey, revision: seenDataConfig.current.revision + 1 }
+  }
+  const dataRevision = targetRevision + componentRevision + seenDataConfig.current.revision
+  const sharedClient = useMemo(() => connection === undefined ? undefined : new MnemonClient(connection, sessionId, workspaceId), [connection, sessionId, workspaceId])
+  const view = useViewStore(sharedClient, dataRevision)
   const pages = usePageTrail()
-  // A layer an earlier configuration turned off comes back on through its saved switch.
+  const dashboard = view.state.dashboard
+  const openPage = pages.open
+  useEffect(() => {
+    if (dashboard === null || component !== undefined) return
+    const take = (): void => {
+      const requested = takeComponentPageRequest()
+      const entry = requested === undefined ? undefined : entryByPackage(dashboard, requested.packageName)
+      if (entry !== undefined) openPage(entry.entryId, 'configuration', requested?.section)
+    }
+    take()
+    return subscribeComponentPage(take)
+  }, [dashboard, component, openPage])
   const layerSettings = useMemo<LayerSettings>(() => ({
     set: async (layerId, enabled) => {
       await scope.mutate([{ op: 'set', path: ['memoryTopology', 'layers', layerId, 'enabled'], value: enabled }])
       setTargetRevision(revision => revision + 1)
     },
   }), [scope])
-  // Every change says what it did where the user is looking, and points at the rows it touched.
   const root = useRef<HTMLElement | null>(null)
-  const feedbackToast = useViewFeedback(view, root, t, language)
+  const [tab, setLocalTab] = useState<SettingsTab>(() => settingsTab?.getSnapshot() ?? 'composition')
+  const setTab = useCallback((next: SettingsTab) => { setLocalTab(next); settingsTab?.choose(next) }, [settingsTab])
+  const [storagePending, setStoragePending] = useState(false)
+  const tabsId = useId()
+  const revealBoard = useCallback(() => {
+    flushSync(() => setTab('composition'))
+    root.current?.querySelector<HTMLElement>('[data-mnemon-target="overview"]')?.focus({ preventScroll: true })
+  }, [setTab])
+  const feedbackToast = useViewFeedback(view, root, t, language, revealBoard)
   const [memorySystem, setMemorySystem] = useState<MemoryCompositionStatus | null>(null)
-  const [memorySystemState, setMemorySystemState] = useState<'unavailable' | 'loading' | 'ready' | 'error'>(connection === undefined ? 'unavailable' : 'loading')
+  const [memorySystemState, setMemorySystemState] = useState<'unavailable' | 'loading' | 'ready' | 'error'>(sharedClient === undefined ? 'unavailable' : 'loading')
   const topologyRequest = useRef(0)
-  const { target } = usePackTarget(connection, sessionId, workspaceId, dataRevision)
+  const { target } = usePackTarget(connection, sessionId, workspaceId, dataRevision, sharedClient)
 
   useEffect(() => {
-    if (connection === undefined) {
+    if (sharedClient === undefined) {
       topologyRequest.current += 1
       setMemorySystem(null)
       setMemorySystemState('unavailable')
@@ -102,7 +140,7 @@ export function MnemonSettingsCard({ scope, interactionScope: suppliedInteractio
     const request = topologyRequest.current + 1
     topologyRequest.current = request
     setMemorySystemState('loading')
-    void new MnemonClient(connection, sessionId, workspaceId).memorySystem().then(descriptor => {
+    void sharedClient.memorySystem().then(descriptor => {
       if (topologyRequest.current !== request) return
       setMemorySystem(descriptor)
       setMemorySystemState('ready')
@@ -112,74 +150,136 @@ export function MnemonSettingsCard({ scope, interactionScope: suppliedInteractio
       setMemorySystemState('error')
     })
     return () => { topologyRequest.current += 1 }
-  }, [connection, sessionId, workspaceId, dataRevision])
+  }, [sharedClient, dataRevision])
 
   const coreUser = useMemo(() => isRecord(coreSnapshot.user) ? coreSnapshot.user : {}, [coreSnapshot.user])
   const loading = coreSnapshot.status === 'loading' || interactionSnapshot.status === 'loading'
-  // A successful writable settings snapshot is the Host's authoritative
-  // capability grant. DSH authenticates the complete Host API, so transport
-  // locality is not a capability signal.
-  const writable = coreSnapshot.writable && interactionSnapshot.writable
+  const readOnly = (coreSnapshot.status === 'ready' && !coreSnapshot.writable)
+    || (interactionSnapshot.status === 'ready' && !interactionSnapshot.writable)
   const display = useLive(normalizeDisplayMode(coreSnapshot.value?.displayMode), async value => { await scope.mutate([{ op: 'set', path: ['displayMode'], value }]) })
   const turnBar = useLive(interactionSnapshot.value?.turnBar !== false, async value => { await interactionScope.mutate([{ op: 'set', path: ['turnBar'], value }]) })
   const saveAction = useLive(interactionSnapshot.value?.saveAction !== false, async value => { await interactionScope.mutate([{ op: 'set', path: ['saveAction'], value }]) })
+  const taskAgent = useTaskAgentModel({ scope, connection, sessionId, workspaceId })
+  const confirmWrites = useLive(coreSnapshot.value?.confirmWrites === true, async value => { await scope.mutate([{ op: 'set', path: ['confirmWrites'], value }]) })
 
-  // The page's composition opens each component's page; what the component contributed renders there.
   const settingsRenderer = useMemo<ComponentSettingsRenderer | undefined>(() => componentSettings === undefined ? undefined : {
     has: packageName => componentSettings.has(packageName),
-    render: (entry, writableNow) => componentSettings.render(entry, {
-      enabled: entry.enabled, label: componentCopy(entry, language).label, writable: writableNow, language,
+    render: (entry, writableNow, section) => componentSettings.render(entry, {
+      enabled: entry.enabled, label: componentCopy(entry, localePreference).label, writable: writableNow, language,
       ...(sessionId === undefined ? {} : { sessionId }),
       ...(workspaceId === undefined ? {} : { workspace: { id: workspaceId, ...(workspaceLabel === undefined ? {} : { label: workspaceLabel }) } }),
+      ...(section === undefined ? {} : { section }),
     }),
-  }, [componentSettings, language, sessionId, workspaceId, workspaceLabel])
+  }, [componentSettings, language, localePreference, sessionId, workspaceId, workspaceLabel])
 
+  const unavailableScopes = [
+    ...(coreSnapshot.status === 'unavailable' ? [scope] : []),
+    ...(interactionScope !== scope && interactionSnapshot.status === 'unavailable' ? [interactionScope] : []),
+  ]
+  const readFailure = unavailableScopes.length > 0 && <>
+    <p className={css.error} role="alert">{t('config.unavailable')} {coreSnapshot.error ?? interactionSnapshot.error}</p>
+    {unavailableScopes.some(failed => failed.retry !== undefined) && (
+      <Button variant="outline" size="sm" onClick={() => { for (const failed of unavailableScopes) void failed.retry?.() }}>
+        {t('config.retry')}
+      </Button>
+    )}
+  </>
   if (coreSnapshot.status === 'unavailable' && interactionSnapshot.status === 'unavailable') {
-    return <section className={css.page} aria-label={t('config.aria')}><p className={css.error} role="alert">{t('config.unavailable')}</p></section>
+    return <section className={css.page} aria-label={t('config.aria')}>{readFailure}</section>
   }
 
   const coreDisabled = loading || !coreSnapshot.writable
   const readOnlyNotice = connection !== undefined && isRemoteConnection(connection) ? t('config.remoteReadOnly') : t('config.readOnly')
   const interactionDisabled = loading || !interactionSnapshot.writable
-  // DSH's row page for one component shows that component's page alone.
   if (component !== undefined) {
     return <section ref={root} className={css.page} aria-label={t('config.aria')} aria-busy={loading}>
-      {!writable && !loading && <p className={css.readOnlyNotice}>{readOnlyNotice}</p>}
+      {readFailure}
+      {readOnly && !loading && <p className={css.readOnlyNotice}>{readOnlyNotice}</p>}
       <CompositionBoard view={view} system={memorySystem} systemPending={memorySystemState === 'loading'} layers={layerSettings} readOnly={!coreSnapshot.writable} language={language} t={t}
-        pages={pages} page={component} {...(settingsRenderer === undefined ? {} : { componentSettings: settingsRenderer })} />
+        pages={pages} page={component} head={rowHeads.get(component)} {...(settingsRenderer === undefined ? {} : { componentSettings: settingsRenderer })} />
       {feedbackToast}
     </section>
   }
-  // The DSH Plugins page draws the plugin's title and description above this
-  // section. Composition comes first, then where memory lives, then how the
-  // in-conversation surfaces behave.
+  const tabIds = (value: SettingsTab) => ({ tab: `${tabsId}-${value}-tab`, panel: `${tabsId}-${value}-panel` })
+  const tabItem = (value: SettingsTab, label: string, pending = false): SegmentedTab<SettingsTab> => ({
+    value, id: tabIds(value).tab, panelId: tabIds(value).panel,
+    label: <span className={css.tabLabel}>
+      <span className={css.tabText}>{label}</span>
+      {pending && <><span className={css.tabPending} aria-hidden="true" /><span className={css.visuallyHidden}> {t('config.unsaved')}</span></>}
+    </span>,
+  })
+  const storageTab = tabItem('storage', t('config.storageTitle'), storagePending)
+  const generalTab = tabItem('general', t('config.generalTab'))
+  const tabs: readonly [SegmentedTab<SettingsTab>, ...SegmentedTab<SettingsTab>[]] = compositionUnavailable(view, memorySystem)
+    ? [storageTab, generalTab]
+    : [tabItem('composition', t('config.compositionTab')), storageTab, generalTab]
+  const shownTab = tabs.some(item => item.value === tab) ? tab : tabs[0].value
+  const panelProps = (value: SettingsTab) => ({
+    role: 'tabpanel', id: tabIds(value).panel, 'aria-labelledby': tabIds(value).tab,
+    className: css.tabPanel, hidden: value !== shownTab,
+  })
   return (
-    <section ref={root} className={css.page} aria-label={t('config.aria')} aria-busy={loading}>
+    <section ref={root} className={`${css.page} ${css.mainPage}`} aria-label={t('config.aria')} aria-busy={loading}>
+      {readFailure}
       {loading ? <p className={css.loading} role="status">{t('common.loading')}</p> : <>
-        {/* Like DSH's own settings forms, a read-only document says so above its controls. */}
-        {!writable && <p className={css.readOnlyNotice}>{readOnlyNotice}</p>}
-        <CompositionBoard view={view} system={memorySystem} systemPending={memorySystemState === 'loading'} layers={layerSettings} readOnly={!coreSnapshot.writable} language={language} t={t}
-          pages={pages} {...(settingsRenderer === undefined ? {} : { componentSettings: settingsRenderer })} />
+        {readOnly && <p className={css.readOnlyNotice}>{readOnlyNotice}</p>}
+        <SegmentedTabs items={tabs} value={shownTab} onChange={setTab} label={t('config.sectionTabs')} className={css.tabs} />
 
-        <MnemonStorageSection scope={scope} value={coreSnapshot.value} user={coreUser} disabled={coreDisabled} dashboard={view.state.dashboard} target={target}
-          {...(connection === undefined ? {} : { connection })} {...(sessionId === undefined ? {} : { sessionId })} {...(workspaceId === undefined ? {} : { workspaceId })}
-          language={language} t={t} onOpen={entry => pages.open(entry.entryId, 'configuration')} onSaved={() => setTargetRevision(revision => revision + 1)} />
+        <div {...panelProps('composition')}>
+          <CompositionBoard view={view} system={memorySystem} systemPending={memorySystemState === 'loading'} layers={layerSettings} readOnly={!coreSnapshot.writable} language={language} t={t}
+            pages={pages} {...(settingsRenderer === undefined ? {} : { componentSettings: settingsRenderer })} />
+        </div>
 
-        <section className={css.section} aria-labelledby="mnemon-interface-heading">
-          <div className={css.sectionHeading}><h2 id="mnemon-interface-heading">{t('config.interfaceTitle')}</h2></div>
-          <div className={css.rows}>
-            <SelectRow id="mnemon-display" label={t('config.displayTitle')} value={display.value} disabled={coreDisabled} onChange={display.set} options={[
-              { value: 'sidebar', label: t('config.displaySidebar'), detail: t('config.displaySidebarHint') },
-              { value: 'builtin', label: t('config.displayBuiltin'), detail: t('config.displayBuiltinHint') },
-            ]} />
-            <ToggleRow id="mnemon-interaction-turn-bar" label={t('config.interactionTurnBar')} hint={t('config.interactionTurnBarHint')} checked={turnBar.value} disabled={interactionDisabled} onChange={turnBar.set} />
-            <ToggleRow id="mnemon-interaction-save-action" label={t('config.interactionSaveAction')} hint={t('config.interactionSaveActionHint')} checked={saveAction.value} disabled={interactionDisabled} onChange={saveAction.set} />
-          </div>
-          <WriteFailure error={display.failed ?? turnBar.failed ?? saveAction.failed} t={t} />
-        </section>
+        <div {...panelProps('storage')}>
+          <MnemonStorageSection scope={scope} value={coreSnapshot.value} user={coreUser} disabled={coreDisabled} dashboard={view.state.dashboard} target={target}
+            {...(sharedClient === undefined ? {} : { client: sharedClient })}
+            {...(directoryPicker === undefined ? {} : { directoryPicker })}
+            {...(connection === undefined ? {} : { connection })} {...(sessionId === undefined ? {} : { sessionId })} {...(workspaceId === undefined ? {} : { workspaceId })}
+            language={language} t={t} onOpen={(entry, section) => pages.open(entry.entryId, 'configuration', section)} onSaved={() => setTargetRevision(revision => revision + 1)}
+            onDataChanged={componentChanges.bump} onDraftChange={setStoragePending} />
+        </div>
 
-        {/* DSH draws the bundle's component list right below this configuration. */}
-        <p className={css.componentListNote}>{t('config.componentListNote')}</p>
+        <div {...panelProps('general')}>
+          <section className={css.section} data-settings-section="write-confirmation" aria-labelledby="mnemon-write-confirmation-heading">
+            <div className={css.sectionHeading}><Heading id="mnemon-write-confirmation-heading">{t('config.memoryWriting')}</Heading></div>
+            <div className={css.rows}>
+              <ToggleRow id="mnemon-confirm-writes" label={t('config.confirmWrites')}
+                badge={confirmWrites.value ? <Tag tone="warning">{t('config.confirmWritesBadge')}</Tag> : undefined}
+                hint={t('config.confirmWritesHint')}
+                checked={confirmWrites.value} disabled={coreDisabled} onChange={confirmWrites.set} />
+            </div>
+            <WriteFailure error={confirmWrites.failed} t={t} />
+          </section>
+
+          <section className={css.section} data-settings-section="task-agent" aria-labelledby="mnemon-task-agent-heading">
+            <div className={css.sectionHeading}>
+              <Heading id="mnemon-task-agent-heading">{t('config.taskAgentSectionTitle')}</Heading>
+              <p>{t('config.taskAgentSectionDescription')}</p>
+              {taskAgent.catalog.state === 'loading' && <span className={css.miniSpinner} aria-hidden="true" />}
+            </div>
+            <div className={css.rows}>
+              <TaskAgentModelRows idPrefix="mnemon-card-task-agent" mode={taskAgent.choosing ? 'fixed' : taskAgent.route.mode} route={taskAgent.route}
+                settled={taskAgent.settled} choosing={taskAgent.choosing} catalog={taskAgent.catalog.value} state={taskAgent.catalog.state}
+                error={taskAgent.catalog.error} retry={taskAgent.retry} disabled={coreDisabled} onMode={taskAgent.setMode} onRoute={taskAgent.setRoute} t={t} />
+            </div>
+            <WriteFailure error={taskAgent.failed} t={t} />
+          </section>
+
+          <section className={css.section} aria-labelledby="mnemon-interface-heading">
+            <div className={css.sectionHeading}><Heading id="mnemon-interface-heading">{t('config.interfaceTitle')}</Heading></div>
+            <div className={css.rows}>
+              <SelectRow id="mnemon-display" label={t('config.displayTitle')} value={display.value} disabled={coreDisabled} onChange={display.set} options={[
+                { value: 'sidebar', label: t('config.displaySidebar'), detail: t('config.displaySidebarHint') },
+                { value: 'builtin', label: t('config.displayBuiltin'), detail: t('config.displayBuiltinHint') },
+              ]} />
+              <ToggleRow id="mnemon-interaction-turn-bar" label={t('config.interactionTurnBar')} hint={t('config.interactionTurnBarHint')} checked={turnBar.value} disabled={interactionDisabled} onChange={turnBar.set} />
+              <ToggleRow id="mnemon-interaction-save-action" label={t('config.interactionSaveAction')} hint={t('config.interactionSaveActionHint')} checked={saveAction.value} disabled={interactionDisabled} onChange={saveAction.set} />
+            </div>
+            <WriteFailure error={display.failed ?? turnBar.failed ?? saveAction.failed} t={t} />
+          </section>
+        </div>
+
+        {groupRowListed && <p className={css.componentListNote}>{t('config.componentListNote')}</p>}
 
         {feedbackToast}
       </>}

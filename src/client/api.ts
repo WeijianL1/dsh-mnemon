@@ -2,44 +2,86 @@ import {
   MNEMON_ACTIVATION_CHANNEL,
   MNEMON_PACK_CHANNEL,
   MNEMON_READ_CHANNEL,
+  MNEMON_REVIEW_CHANNEL,
+  MNEMON_SYNC_CHANNEL,
   MNEMON_WRITE_CHANNEL,
   MNEMON_VIEW_CHANNEL,
   MNEMON_VIEW_WRITE_CHANNEL,
   type MemoryViewDashboard,
   type MemoryViewConfigurationRequest,
   type AssistantMessageText,
+  type SkillActivitySnapshot,
   type ClientConnectionHandle,
   type JsonValue,
-  type MemoryProviderServiceCatalog,
-  type MemoryProviderServiceView,
   type MemoryCompositionStatus,
   type MemorySourceManagementCatalog,
   type MemorySourceManagementResult,
+  type MnemonPackComponent,
+  type MnemonRpcChannel,
+  type MnemonRpcEndpoint,
   type MnemonPackExport,
   type MnemonPackImportResult,
   type MnemonPackPreview,
   type MnemonPackTarget,
-  type MnemonEmbeddingStatus,
+  type MnemonReconcileResult,
+  type MnemonReviewApplyResult,
+  type MnemonReviewEntry,
+  type MnemonReviewLedgerView,
+  type MnemonSyncBackupList,
+  type MnemonSyncConfigView,
+  type MnemonSyncDiff,
+  type MnemonSyncGitHubPoll,
+  type MnemonSyncGitHubRepository,
+  type MnemonSyncGitHubRepositoryList,
+  type MnemonSyncGitHubStatus,
+  type MnemonSyncPreview,
+  type MnemonSyncPullResult,
+  type MnemonSyncPushResult,
+  type MnemonSyncStatus,
   type StatusView,
+  type SupervisedWritebackResult,
   type TaskAgentModelCatalog,
   type TurnMemoryActivity,
   type TurnMemoryActivitySnapshot,
-  type UpdateMemoryProviderServiceRequest,
   type VersionComponentId,
   type VersionStatus,
   type VersionUpdateResult,
 } from "../host/protocol.ts"
 import { callMnemonRpc } from './remote-rpc.ts'
 
+type ComponentChannel<Mode extends 'read' | 'write'> = Mode extends 'read' ? typeof MNEMON_READ_CHANNEL : typeof MNEMON_WRITE_CHANNEL
+
 interface TurnActivityCacheEntry {
   cursor: number
   activities: Map<number, TurnMemoryActivity>
-  inFlight?: Promise<TurnMemoryActivitySnapshot>
+  inFlight?: Promise<ReadonlyMap<number, TurnMemoryActivity>>
 }
 
+const MAX_TURN_ACTIVITY_SESSIONS = 32
 const turnActivityCache = new WeakMap<ClientConnectionHandle, Map<string, TurnActivityCacheEntry>>()
 
-async function loadTurnActivities(connection: ClientConnectionHandle, sessionId: string | undefined, requiredCursor: number): Promise<TurnMemoryActivitySnapshot> {
+function touchTurnActivityEntry(
+  sessions: Map<string, TurnActivityCacheEntry>,
+  key: string,
+  entry: TurnActivityCacheEntry,
+): void {
+  sessions.delete(key)
+  sessions.set(key, entry)
+  if (sessions.size <= MAX_TURN_ACTIVITY_SESSIONS) return
+  for (const [candidateKey, candidate] of sessions) {
+    if (candidateKey !== key && candidate.inFlight === undefined) {
+      sessions.delete(candidateKey)
+      if (sessions.size <= MAX_TURN_ACTIVITY_SESSIONS) return
+    }
+  }
+  while (sessions.size > MAX_TURN_ACTIVITY_SESSIONS) {
+    const oldest = sessions.keys().next().value
+    if (oldest === undefined || oldest === key) break
+    sessions.delete(oldest)
+  }
+}
+
+async function loadTurnActivities(connection: ClientConnectionHandle, sessionId: string | undefined, requiredCursor: number): Promise<ReadonlyMap<number, TurnMemoryActivity>> {
   let sessions = turnActivityCache.get(connection)
   if (sessions === undefined) {
     sessions = new Map()
@@ -49,21 +91,23 @@ async function loadTurnActivities(connection: ClientConnectionHandle, sessionId:
   let entry = sessions.get(key)
   if (entry === undefined) {
     entry = { cursor: -1, activities: new Map() }
-    sessions.set(key, entry)
   }
-  if (entry.cursor >= requiredCursor) return { cursor: entry.cursor, activities: [...entry.activities.values()] }
+  touchTurnActivityEntry(sessions, key, entry)
+  if (entry.cursor >= requiredCursor) return entry.activities
   if (entry.inFlight !== undefined) {
-    const snapshot = await entry.inFlight
-    return snapshot.cursor >= requiredCursor ? snapshot : loadTurnActivities(connection, sessionId, requiredCursor)
+    const activities = await entry.inFlight
+    return entry.cursor >= requiredCursor ? activities : loadTurnActivities(connection, sessionId, requiredCursor)
   }
 
   const request = callMnemonRpc(connection, MNEMON_READ_CHANNEL, 'turn-activities', sessionId === undefined ? {} : { sessionId })
     .then(response => {
       if (!response.ok) throw new Error(response.error.message)
       const snapshot = response.value as TurnMemoryActivitySnapshot
+      const activities = new Map<number, TurnMemoryActivity>()
+      for (const activity of snapshot.activities) activities.set(activity.turn, activity)
       entry!.cursor = snapshot.cursor
-      entry!.activities = new Map(snapshot.activities.map(activity => [activity.turn, activity]))
-      return snapshot
+      entry!.activities = activities
+      return activities
     })
     .finally(() => { delete entry!.inFlight })
   entry.inFlight = request
@@ -73,9 +117,12 @@ async function loadTurnActivities(connection: ClientConnectionHandle, sessionId:
 export class MnemonClient {
   constructor(private readonly connection: ClientConnectionHandle, private readonly sessionId?: string, private readonly workspaceId?: string) {}
 
-  private async call<T>(channel: string, endpoint: string, payload: unknown): Promise<T> {
+  private async call<T, Channel extends MnemonRpcChannel = MnemonRpcChannel>(channel: Channel, endpoint: MnemonRpcEndpoint<Channel>, payload: unknown): Promise<T> {
     const response = await callMnemonRpc(this.connection, channel, endpoint, payload)
-    if (!response.ok) throw new Error(response.error.message)
+    if (!response.ok) {
+      const reason = (response.error.details as { reason?: unknown } | undefined)?.reason
+      throw Object.assign(new Error(response.error.message), typeof reason === 'string' ? { reason } : {})
+    }
     return response.value as T
   }
 
@@ -93,10 +140,6 @@ export class MnemonClient {
 
   statusSummary(): Promise<StatusView> {
     return this.call(MNEMON_READ_CHANNEL, 'status-summary', this.scoped())
-  }
-
-  embeddingStatus(): Promise<MnemonEmbeddingStatus> {
-    return this.call(MNEMON_READ_CHANNEL, 'embedding-status', this.scoped())
   }
 
   memorySystem(): Promise<MemoryCompositionStatus> {
@@ -125,7 +168,7 @@ export class MnemonClient {
   }
 
   taskAgentModels(includeCatalog?: boolean): Promise<TaskAgentModelCatalog> {
-    return this.call(MNEMON_READ_CHANNEL, 'task-agent-models', includeCatalog === undefined ? {} : { includeCatalog })
+    return this.call(MNEMON_READ_CHANNEL, 'task-agent-models', this.scoped(includeCatalog === undefined ? {} : { includeCatalog }))
   }
 
   versions(): Promise<VersionStatus> {
@@ -136,26 +179,24 @@ export class MnemonClient {
     return this.call(MNEMON_WRITE_CHANNEL, 'version-update', { component })
   }
 
-  providerServices(): Promise<MemoryProviderServiceCatalog> {
-    return this.call(MNEMON_READ_CHANNEL, 'provider-services', this.scoped())
+  componentOperation<T, Mode extends 'read' | 'write' = 'read' | 'write'>(mode: Mode, endpoint: MnemonRpcEndpoint<ComponentChannel<Mode>>, payload: object): Promise<T> {
+    return this.call(mode === 'read' ? MNEMON_READ_CHANNEL : MNEMON_WRITE_CHANNEL, endpoint, this.scoped(payload))
   }
 
-  updateProviderService(request: UpdateMemoryProviderServiceRequest): Promise<MemoryProviderServiceView> {
-    return this.call(MNEMON_WRITE_CHANNEL, 'provider-service-update', this.scoped(request))
-  }
-
-  /** Settled memory-tool activity of one turn, shared across all mounted tails. */
   async turnActivity(turn: number, cursor = 0): Promise<TurnMemoryActivity | null> {
-    const snapshot = await loadTurnActivities(this.connection, this.sessionId, cursor)
-    return snapshot.activities.find(activity => activity.turn === turn) ?? null
+    const activities = await loadTurnActivities(this.connection, this.sessionId, cursor)
+    return activities.get(turn) ?? null
   }
 
-  /** Plain text of one finalized assistant message; null when absent or empty. */
+  skillActivity(): Promise<SkillActivitySnapshot> {
+    return this.call(MNEMON_READ_CHANNEL, 'skill-activity', { sessionId: this.sessionId })
+  }
+
   assistantMessageText(messageId: string): Promise<AssistantMessageText | null> {
     return this.call(MNEMON_READ_CHANNEL, 'assistant-message', { sessionId: this.sessionId, messageId })
   }
 
-  supervise(content: string, idempotencyKey?: string): Promise<{ delegated: true; sessionId: string; runId: string; provider: string; summary: string; action: string; memoryBodyIds: string[] }> {
+  supervise(content: string, idempotencyKey?: string): Promise<SupervisedWritebackResult> {
     return this.call(MNEMON_WRITE_CHANNEL, 'supervise', this.scoped({ content, ...(idempotencyKey === undefined ? {} : { idempotencyKey }) }))
   }
 
@@ -173,5 +214,90 @@ export class MnemonClient {
 
   importPack(base64: string): Promise<MnemonPackImportResult> {
     return this.call(MNEMON_PACK_CHANNEL, 'import', this.scoped({ base64 }))
+  }
+
+  reviewLedger(): Promise<MnemonReviewLedgerView> {
+    return this.call(MNEMON_REVIEW_CHANNEL, 'view', {})
+  }
+
+  reconcile(guidance?: string): Promise<MnemonReconcileResult> {
+    const text = guidance?.trim() ?? ''
+    return this.call(MNEMON_REVIEW_CHANNEL, 'reconcile', this.scoped(text === '' ? {} : { guidance: text }))
+  }
+
+  reviewOpinion(id: string, text: string, author: 'user' | 'agent' = 'user'): Promise<MnemonReviewEntry> {
+    return this.call(MNEMON_REVIEW_CHANNEL, 'opinion', { id, text, author })
+  }
+
+  decideReview(id: string, status: 'accepted' | 'rejected'): Promise<MnemonReviewEntry> {
+    return this.call(MNEMON_REVIEW_CHANNEL, 'decide', { id, status })
+  }
+
+  reopenReview(id: string): Promise<MnemonReviewEntry> {
+    return this.call(MNEMON_REVIEW_CHANNEL, 'reopen', { id })
+  }
+
+  applyReview(id: string, operations?: number[]): Promise<MnemonReviewApplyResult> {
+    return this.call(MNEMON_REVIEW_CHANNEL, 'apply', this.scoped({ id, ...(operations === undefined ? {} : { operations }) }))
+  }
+
+  syncStatus(): Promise<MnemonSyncStatus> {
+    return this.call(MNEMON_SYNC_CHANNEL, 'status', this.scoped())
+  }
+
+  configureSync(patch: { repoUrl?: string | null; branch?: string; subdir?: string; token?: string | null; authorName?: string; authorEmail?: string; autoBackupMinutes?: number; machineLabel?: string | null }): Promise<MnemonSyncConfigView> {
+    return this.call(MNEMON_SYNC_CHANNEL, 'configure', this.scoped(patch))
+  }
+
+  pushSync(message?: string): Promise<MnemonSyncPushResult> {
+    return this.call(MNEMON_SYNC_CHANNEL, 'push', this.scoped({ ...(message === undefined ? {} : { message }), confirmed: true }))
+  }
+
+  previewSync(): Promise<MnemonSyncPreview> {
+    return this.call(MNEMON_SYNC_CHANNEL, 'preview', this.scoped())
+  }
+
+  syncBackups(limit?: number): Promise<MnemonSyncBackupList> {
+    return this.call(MNEMON_SYNC_CHANNEL, 'backups', this.scoped(limit === undefined ? {} : { limit }))
+  }
+
+  syncDiff(): Promise<MnemonSyncDiff> {
+    return this.call(MNEMON_SYNC_CHANNEL, 'diff', this.scoped())
+  }
+
+  pullSync(components?: MnemonPackComponent[], revive?: boolean): Promise<MnemonSyncPullResult> {
+    return this.call(MNEMON_SYNC_CHANNEL, 'pull', this.scoped({
+      ...(components === undefined ? {} : { components }),
+      ...(revive === true ? { revive: true } : {}),
+      confirmed: true,
+    }))
+  }
+
+  githubStatus(): Promise<MnemonSyncGitHubStatus> {
+    return this.call(MNEMON_SYNC_CHANNEL, 'github-status', this.scoped())
+  }
+
+  githubStart(): Promise<MnemonSyncGitHubStatus> {
+    return this.call(MNEMON_SYNC_CHANNEL, 'github-start', this.scoped())
+  }
+
+  githubPoll(): Promise<MnemonSyncGitHubPoll> {
+    return this.call(MNEMON_SYNC_CHANNEL, 'github-poll', this.scoped())
+  }
+
+  githubCancel(): Promise<MnemonSyncGitHubStatus> {
+    return this.call(MNEMON_SYNC_CHANNEL, 'github-cancel', this.scoped())
+  }
+
+  githubSignOut(): Promise<MnemonSyncGitHubStatus> {
+    return this.call(MNEMON_SYNC_CHANNEL, 'github-signout', this.scoped())
+  }
+
+  githubRepositories(): Promise<MnemonSyncGitHubRepositoryList> {
+    return this.call(MNEMON_SYNC_CHANNEL, 'github-repositories', this.scoped())
+  }
+
+  githubCreateRepository(name: string, isPrivate: boolean): Promise<MnemonSyncGitHubRepository> {
+    return this.call(MNEMON_SYNC_CHANNEL, 'github-create', this.scoped({ name, private: isPrivate }))
   }
 }

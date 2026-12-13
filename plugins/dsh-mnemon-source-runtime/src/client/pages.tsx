@@ -1,16 +1,19 @@
-import { css, sidebarCss, useT } from './presentation.ts'
+import { css, MnemonTooltip, sidebarCss, useT } from './presentation.ts'
 import type { JSX } from 'react'
-import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type CSSProperties, type FormEvent } from 'react'
 import { type RuntimeMemoryEntry, type RuntimeMemoryImportance, type RuntimeMemorySnapshot, type RuntimeMemoryTarget } from '../contracts.ts'
 import type { RuntimePageClient } from './api.ts'
-import { type MnemonKey, appearanceClass, useLocale, humanBytes, message, parseBranchesInput, PageHeader, ProgressiveFooter, SidebarModal, SearchField, SelectField } from 'dsh-mnemon/client'
+import { type MnemonKey, appearanceClass, useLocale, humanBytes, message, parseBranchesInput, PageHeader, ProgressiveFooter, Reveal, SidebarModal, SearchField, SelectField } from 'dsh-mnemon/client'
 
-/** Whitespace folded, as a conversation turn quotes an entry it wrote. */
 function fold(text: string): string {
   return text.replace(/\s+/gu, ' ').trim()
 }
 
-export function RuntimePage(props: { client: RuntimePageClient; revision: number; writeEnabled: boolean; focusText?: string; onRevealElement?(element: HTMLElement): void; onMutate: () => void }): JSX.Element {
+function entrySelector(entry: RuntimeMemoryEntry) {
+  return entry.target === 'memory' ? { matchBranches: entry.branches ?? [] } : {}
+}
+
+export function RuntimePage(props: { client: RuntimePageClient; revision: number; writeEnabled: boolean; focusText?: string; onRevealElement?(element: HTMLElement): void; onMutate?: () => void }): JSX.Element {
   const t = useT()
   const locale = useLocale()
   const runtimeAddFormId = useId()
@@ -37,7 +40,6 @@ export function RuntimePage(props: { client: RuntimePageClient; revision: number
   const [visibleLimit, setVisibleLimit] = useState(pageSize)
   const listRef = useRef<HTMLDivElement | null>(null)
   const revealed = useRef(false)
-  // A turn quotes what it wrote, cut short with an ellipsis when long.
   const focus = props.focusText === undefined ? '' : fold(props.focusText).replace(/…$/u, '')
   const focused = (entry: RuntimeMemoryEntry) => focus !== '' && fold(entry.content).startsWith(focus)
 
@@ -58,7 +60,7 @@ export function RuntimePage(props: { client: RuntimePageClient; revision: number
     else element.scrollIntoView?.({ block: 'nearest' })
   }, [snapshot, visibleLimit])
 
-  const entryKey = (entry: RuntimeMemoryEntry) => `${entry.target}:${entry.created_at}:${entry.content}`
+  const entryKey = (entry: RuntimeMemoryEntry) => JSON.stringify([entry.target, entry.created_at, entry.content, [...(entry.branches ?? [])].sort()])
   const mutate = async (request: Parameters<RuntimePageClient['mutateRuntimeMemory']>[0]) => {
     setNotice(null); setError(null)
     const result = await props.client.mutateRuntimeMemory(request)
@@ -66,9 +68,11 @@ export function RuntimePage(props: { client: RuntimePageClient; revision: number
       ? t(`runtime.result.${request.action}` as MnemonKey, { target: t(`runtime.target.${request.target}` as MnemonKey), count: result.entryCount })
       : result.maintenance.kind === 'local-compaction'
         ? t('runtime.result.localCompaction', { target: t(`runtime.target.${request.target}` as MnemonKey), count: result.entryCount })
+        : result.maintenance.kind === 'local-archive'
+          ? t('runtime.result.localArchive', { target: t(`runtime.target.${request.target}` as MnemonKey), count: result.entryCount, archived: result.archived?.entries ?? 0 })
         : t('runtime.result.maintenance', { target: t(`runtime.target.${request.target}` as MnemonKey), count: result.entryCount, spaces: result.maintenance.memoryBodyIds.join(', ') || '—' }))
     await load()
-    props.onMutate()
+    props.onMutate?.()
   }
   const add = async (event: FormEvent) => {
     event.preventDefault()
@@ -91,15 +95,26 @@ export function RuntimePage(props: { client: RuntimePageClient; revision: number
     try {
       const rawBranches = editBranches.trim()
       const branchDelta = entry.target !== 'memory' || rawBranches === editBranchesOriginal.trim() ? undefined : rawBranches === '' ? [] : parseBranchesInput(editBranches)
-      await mutate({ action: 'replace', target: entry.target, old_text: entry.content, content: editContent, importance: editImportance, ...(branchDelta === undefined ? {} : { branches: branchDelta }) })
+      await mutate({ action: 'replace', target: entry.target, old_text: entry.content, content: editContent, importance: editImportance, ...entrySelector(entry), ...(branchDelta === undefined ? {} : { branches: branchDelta }) })
       setEditing(null)
     } catch (reason) { setError(message(reason)) } finally { setSaving(false) }
   }
   const remove = async (entry: RuntimeMemoryEntry) => {
     setSaving(true)
     try {
-      await mutate({ action: 'remove', target: entry.target, old_text: entry.content })
+      await mutate({ action: 'remove', target: entry.target, old_text: entry.content, ...entrySelector(entry) })
       setRemoving(null)
+    } catch (reason) { setError(message(reason)) } finally { setSaving(false) }
+  }
+  const togglePin = async (entry: RuntimeMemoryEntry) => {
+    if (props.client.pinRuntimeMemory === undefined) return
+    setSaving(true); setError(null); setNotice(null)
+    try {
+      const next = await props.client.pinRuntimeMemory({ target: entry.target, content: entry.content, pinned: entry.pinned !== true, ...entrySelector(entry) })
+      if (next !== undefined && next !== null && Array.isArray(next.entries)) setSnapshot(next)
+      else await load()
+      setNotice(t(entry.pinned === true ? 'runtime.unpinnedNotice' : 'runtime.pinnedNotice'))
+      props.onMutate?.()
     } catch (reason) { setError(message(reason)) } finally { setSaving(false) }
   }
   const runtimeEditActionClass = appearanceClass(css.ghostButton, appearanceClass(sidebarCss.itemActionButton, sidebarCss.itemEditAction))
@@ -109,19 +124,23 @@ export function RuntimePage(props: { client: RuntimePageClient; revision: number
     const key = entryKey(entry)
     const isRemoving = removing === key
     return <article key={key} className={css.runtimeEntry} data-importance={entry.importance} data-target={entry.target} data-focused={focused(entry) || undefined}>
-      <div className={css.runtimeEntryMeta}>{showTarget ? <div className={css.runtimeEntryBadges}><span className={css.runtimeEntryTarget}>{entry.target === 'user' ? 'USER.md' : 'MEMORY.md'}</span><span>{t(`runtime.importance.${entry.importance}` as MnemonKey)}</span>{entry.branches !== undefined && entry.branches.length > 0 && <span className={css.runtimeEntryBranch} title={t('runtime.branchBadge')}>{entry.branches.join(', ')}</span>}</div> : <><span>{t(`runtime.importance.${entry.importance}` as MnemonKey)}</span>{entry.branches !== undefined && entry.branches.length > 0 && <span className={css.runtimeEntryBranch} title={t('runtime.branchBadge')}>{entry.branches.join(', ')}</span>}</>}<time dateTime={entry.created_at}>{new Date(entry.created_at).toLocaleString(locale)}</time></div>
+      <div className={css.runtimeEntryMeta}>{showTarget ? <div className={css.runtimeEntryBadges}><span className={css.runtimeEntryTarget}>{entry.target === 'user' ? 'USER.md' : 'MEMORY.md'}</span><span>{t(`runtime.importance.${entry.importance}` as MnemonKey)}</span>{entry.pinned === true && <span className={css.runtimeEntryBranch}>{t('runtime.pinned')}</span>}{entry.branches !== undefined && entry.branches.length > 0 && <MnemonTooltip label={t('runtime.branchBadge')} side="top"><span className={css.runtimeEntryBranch}>{entry.branches.join(', ')}</span></MnemonTooltip>}</div> : <><span>{t(`runtime.importance.${entry.importance}` as MnemonKey)}</span>{entry.pinned === true && <span className={css.runtimeEntryBranch}>{t('runtime.pinned')}</span>}{entry.branches !== undefined && entry.branches.length > 0 && <MnemonTooltip label={t('runtime.branchBadge')} side="top"><span className={css.runtimeEntryBranch}>{entry.branches.join(', ')}</span></MnemonTooltip>}</>}<time dateTime={entry.created_at}>{new Date(entry.created_at).toLocaleString(locale)}</time></div>
       {<p>{entry.content}</p>}
 
-      <footer>
-        {(props.writeEnabled ? <><button type="button" className={runtimeEditActionClass} disabled={saving && isRemoving} onClick={() => beginEdit(entry)}>{t('runtime.editAction')}</button><button type="button" className={runtimeRemoveActionClass} disabled={saving && isRemoving} onClick={() => { setRemoving(key); setEditing(null) }}>{t('runtime.removeAction')}</button></> : null)}
-      </footer>
+      {props.writeEnabled && (
+        <footer>
+          {props.client.pinRuntimeMemory !== undefined && <button type="button" className={runtimeEditActionClass} disabled={saving} aria-pressed={entry.pinned === true} onClick={() => void togglePin(entry)}>{t(entry.pinned === true ? 'runtime.unpin' : 'runtime.pin')}</button>}
+          <button type="button" className={runtimeEditActionClass} disabled={saving && isRemoving} onClick={() => beginEdit(entry)}>{t('runtime.editAction')}</button>
+          <button type="button" className={runtimeRemoveActionClass} disabled={saving && isRemoving} onClick={() => { setRemoving(key); setEditing(null) }}>{t('runtime.removeAction')}</button>
+        </footer>
+      )}
     </article>
   }
 
   const targetSummary = (value: RuntimeMemoryTarget) => {
     const view = snapshot?.targets[value]
     const percentage = view === undefined || view.limit === 0 ? 0 : Math.min(100, Math.round(view.used / view.limit * 100))
-    return <section className={css.runtimeSummaryCard} aria-label={t(`runtime.target.${value}` as MnemonKey)}><header className={css.runtimeTargetHeader}><div><span>{value === 'user' ? 'USER.md' : 'MEMORY.md'}</span><h3>{t(`runtime.target.${value}` as MnemonKey)}</h3></div><strong>{view?.entryCount ?? 0}</strong></header><div className={css.capacityLine}><div><i style={{ width: `${percentage}%` }} /></div><span>{view === undefined ? '—' : `${humanBytes(view.used)} / ${humanBytes(view.limit)}`}</span></div><p className={css.runtimeTargetDescription}>{t(`runtime.target.${value}.description` as MnemonKey)}</p></section>
+    return <section className={css.runtimeSummaryCard} aria-label={t(`runtime.target.${value}` as MnemonKey)}><header className={css.runtimeTargetHeader}><div><span>{value === 'user' ? 'USER.md' : 'MEMORY.md'}</span><h3>{t(`runtime.target.${value}` as MnemonKey)}</h3></div><strong>{view?.entryCount ?? 0}</strong></header><div className={css.capacityLine}><div><i style={{ width: `${percentage}%` }} /></div><span>{view === undefined ? '—' : `${humanBytes(view.used)} / ${humanBytes(view.limit)}`}</span></div><p className={css.runtimeTargetDescription}>{t(`runtime.target.${value}.description` as MnemonKey)}</p>{view?.pinned !== undefined && <div className={css.runtimePinMeta}>{t('runtime.pinBudget', { count: view.pinned.count, used: view.pinned.characters, limit: view.pinned.limit })}</div>}</section>
   }
   const normalizedQuery = filterQuery.trim().toLocaleLowerCase()
   const filteredEntries = (snapshot?.entries ?? [])
@@ -150,25 +169,38 @@ export function RuntimePage(props: { client: RuntimePageClient; revision: number
   return (
     <div className={css.page}>
       <PageHeader title={t('runtime.title')} description={t('runtime.description')} meta={snapshot === null ? t('common.loading') : t('runtime.total', { count: snapshot.entries.length })} {...(props.writeEnabled ? { action: <button type="button" className={css.primaryButton} onClick={() => setAdding(true)}>{t('runtime.addButton')}</button> } : {})} />
-      {error !== null && <div className={css.inlineError} role="alert">{error}</div>}
-      {notice !== null && <div className={css.runtimeNotice} role="status">{notice}</div>}
+      <Reveal>{error === null ? null : <div className={css.inlineError} role="alert">{error}</div>}</Reveal>
+      <Reveal>{notice === null ? null : <div className={css.runtimeNotice} role="status">{notice}</div>}</Reveal>
 
       {!props.writeEnabled && <div className={css.runtimeReadOnly}>{t('runtime.readOnly')}</div>}
       {<>
         <div className={css.runtimeSummaryGrid}>{targetSummary('user')}{targetSummary('memory')}</div>
         <section className={css.runtimeBrowser} aria-label={t('runtime.entriesAria')}>
           <div className={css.runtimeBrowserToolbar}>
-            <div className={css.runtimeScopeFilter} role="group" aria-label={t('runtime.scopeAria')}><button type="button" data-active={filterTarget === 'all' || undefined} onClick={() => setFilterTarget('all')}>{t('runtime.scopeAll')} <b>{snapshot?.entries.length ?? 0}</b></button><button type="button" data-active={filterTarget === 'user' || undefined} onClick={() => setFilterTarget('user')}>{t('runtime.target.user')} <b>{snapshot?.targets.user.entryCount ?? 0}</b></button><button type="button" data-active={filterTarget === 'memory' || undefined} onClick={() => setFilterTarget('memory')}>{t('runtime.target.memory')} <b>{snapshot?.targets.memory.entryCount ?? 0}</b></button></div>
+            <div className={css.runtimeScopeFilter} role="group" aria-label={t('runtime.scopeAria')}
+              style={{ '--dsh-segment-count': 3, '--dsh-segment-index': filterTarget === 'all' ? 0 : filterTarget === 'user' ? 1 : 2 } as CSSProperties}>
+              <button type="button" data-active={filterTarget === 'all' || undefined} onClick={() => setFilterTarget('all')}>{t('runtime.scopeAll')} <b>{snapshot?.entries.length ?? 0}</b></button>
+              <button type="button" data-active={filterTarget === 'user' || undefined} onClick={() => setFilterTarget('user')}>{t('runtime.target.user')} <b>{snapshot?.targets.user.entryCount ?? 0}</b></button>
+              <button type="button" data-active={filterTarget === 'memory' || undefined} onClick={() => setFilterTarget('memory')}>{t('runtime.target.memory')} <b>{snapshot?.targets.memory.entryCount ?? 0}</b></button>
+            </div>
             <SearchField className={css.runtimeFilterQuery} label={t('runtime.filterAria')} value={filterQuery} onChange={event => setFilterQuery(event.target.value)} placeholder={t('runtime.filterPlaceholder')} />
           </div>
           <div ref={listRef} className={css.runtimeUnifiedList}>{visibleEntries.map(entry => runtimeEntry(entry, true))}{!loading && filteredEntries.length === 0 && <div className={css.runtimeEmpty}><span>○</span><p>{t('runtime.noMatch')}</p></div>}</div>
           {!loading && <ProgressiveFooter visible={visibleEntries.length} total={filteredEntries.length} pageSize={pageSize} onMore={() => setVisibleLimit(value => value + pageSize)} />}
         </section>
       </>}
-      <p className={css.runtimeFootnote}>{t('runtime.footnote')}</p>
       {adding && <SidebarModal title={t('runtime.addTitle')} description={t('runtime.addDescription')} busy={saving} onClose={closeComposer} footer={<div className={css.modalFooterActions}><button type="button" data-dialog-close className={css.secondaryButton} disabled={saving} onClick={closeComposer}>{t('common.cancel')}</button><button type="submit" form={runtimeAddFormId} className={css.primaryButton} disabled={saving || content.trim() === ''}>{saving ? t('runtime.saving') : t('runtime.addAction')}</button></div>}>{composer}</SidebarModal>}
       {editingEntry !== undefined && <SidebarModal title={t('runtime.editContent')} description={t(`runtime.target.${editingEntry.target}` as MnemonKey)} busy={saving} onClose={() => setEditing(null)} footer={<div className={css.modalFooterActions}><button type="button" data-dialog-close className={css.secondaryButton} disabled={saving} onClick={() => setEditing(null)}>{t('common.cancel')}</button><button type="submit" form={runtimeEditFormId} className={css.primaryButton} disabled={saving || editContent.trim() === ''}>{t('runtime.saveEdit')}</button></div>}>{editForm}</SidebarModal>}
-      {removingEntry !== undefined && <SidebarModal title={t('runtime.removeTitle')} description={t(`runtime.target.${removingEntry.target}` as MnemonKey)} busy={saving} onClose={() => setRemoving(null)} footer={<div className={css.modalFooterActions}><button type="button" data-dialog-close data-autofocus className={css.secondaryButton} disabled={saving} onClick={() => setRemoving(null)}>{t('common.cancel')}</button><button type="button" className={css.dangerSolidButton} disabled={saving} onClick={() => void remove(removingEntry)}>{t('runtime.removeAction')}</button></div>}><div className={css.bodyDeleteConfirm}><p>{t('runtime.removeWarning')}</p><div className={css.bodyDeleteSummary}><p className={css.bodyDeleteContent}>{removingEntry.content}</p><span>{t(`runtime.importance.${removingEntry.importance}` as MnemonKey)}</span></div></div></SidebarModal>}
+      {removingEntry !== undefined && <SidebarModal title={t('runtime.removeTitle')} description={t(`runtime.target.${removingEntry.target}` as MnemonKey)} busy={saving} onClose={() => setRemoving(null)} footer={<div className={css.modalFooterActions}><button type="button" data-dialog-close data-autofocus className={css.secondaryButton} disabled={saving} onClick={() => setRemoving(null)}>{t('common.cancel')}</button><button type="button" className={css.dangerSolidButton} disabled={saving} onClick={() => void remove(removingEntry)}>{t('runtime.removeAction')}</button></div>}>
+        <div className={css.bodyDeleteConfirm}>
+          <p>{t('runtime.removeWarning')}</p>
+          <div className={css.bodyDeleteSummary}>
+            <p className={css.bodyDeleteContent}>{removingEntry.content}</p>
+            <span>{t(`runtime.importance.${removingEntry.importance}` as MnemonKey)}</span>
+            {removingEntry.branches !== undefined && removingEntry.branches.length > 0 && <MnemonTooltip label={t('runtime.branchBadge')} side="top"><span className={css.runtimeEntryBranch}>{removingEntry.branches.join(', ')}</span></MnemonTooltip>}
+          </div>
+        </div>
+      </SidebarModal>}
     </div>
   )
 }

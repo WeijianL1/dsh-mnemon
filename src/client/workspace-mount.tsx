@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
-import type { ClientSettingsScope, Config } from "../host/protocol.ts"
+import type { ClientSettingsScope, Config, SkillsConfig } from "../host/protocol.ts"
 import type { MnemonClientContext } from "./dsh-context.ts"
 import type { MnemonTranslate } from './locales.ts'
+import { localeFallbackChain } from './localized-text.ts'
 import { MnemonWorkbench, type MnemonWorkspaceSelection } from './MnemonWorkbench.tsx'
 import type { MNEMON_SOURCE_PAGE_SLOT, MemorySourcePageDirectory } from './source-pages.tsx'
 import type { MNEMON_COMPONENT_STATUS_SLOT } from './component-ui.tsx'
@@ -11,10 +12,11 @@ import type { MnemonBetterSidebarSeat } from './better-sidebar-seat.ts'
 import type { MnemonNativeSidebarSeat } from './native-sidebar-seat.ts'
 import type { MnemonActionSeat } from './action-seat.ts'
 import type { MnemonChangeSignal } from './change-signal.ts'
-import { mountMnemonSidebarEntry } from './sidebar-entry.ts'
 import { MnemonWorkspaceController } from './workspace-controller.ts'
 import { useMnemonSessionId, type MnemonSessionBinding } from './session-binding.ts'
 import css from './MnemonWorkspace.module.css'
+import { MemoryComposerToggle, type MemoryComposer } from './memory-composer.tsx'
+import { createRafCoalescer } from './shared/dom-seat.ts'
 
 const ACTIVE_ATTR = 'data-dsh-mnemon-active'
 const TASKBOARD_ACTIVE_ATTR = 'data-dsh-taskboard-active'
@@ -22,7 +24,6 @@ const SSH_ACTIVE_ATTR = 'data-dsh-ssh-active'
 const ACTIVATE_EVENT = 'dsh-panel-activate'
 const SIDEBAR_CONTEXT_SELECTOR = '[data-dsh-taskboard-entry], [data-dsh-ssh-entry], [class*="sessionRow"], [class*="projectRow"], [class*="searchResultRow"], [class*="searchResultWorkspace"], [class*="newSession"]'
 
-/** Conversation column that the Sidebar workspace overlay covers. */
 function resolveWorkspaceColumn(): HTMLElement | undefined {
   return document.querySelector<HTMLElement>('[data-pane="conversation"]')
     ?? document.querySelector<HTMLElement>('.dshDesktopConversationSurface')
@@ -48,34 +49,54 @@ interface MnemonWorkspaceHostProps {
   localeRuntime: MnemonClientContext['locale']
   sourcePageDirectory: MemorySourcePageDirectory
   navigation?: MnemonWorkspaceNavigation
-  /** Opens the dsh-mnemon page under DSH Plugins while that page offers navigation. */
   configuration?: MnemonActionSeat
-  /** Moves when a component is switched through DSH's plugin manager. */
   componentChanges?: MnemonChangeSignal
   t: MnemonTranslate
   sessionId?: string | undefined
   cwd?: string
   active?: boolean
+  titleBar?: boolean
   renderSlot?: PropsRenderSlots<typeof MNEMON_SOURCE_PAGE_SLOT | typeof MNEMON_COMPONENT_STATUS_SLOT>['renderSlot']
+  focus?: { sourceTypeId: string; title: string }
+  skillsScope?: ClientSettingsScope<SkillsConfig>
+  skillsPanel?: { subscribe(listener: () => void): () => void; getSnapshot(): boolean }
+}
+
+const NO_SKILLS_PANEL = { subscribe: () => () => {}, getSnapshot: () => false }
+const SKILLS_APART = ['skills'] as const
+
+function useHiddenSourceTypes(panel: MnemonWorkspaceHostProps['skillsPanel']): readonly string[] | undefined {
+  const seat = panel ?? NO_SKILLS_PANEL
+  const subscribe = useCallback((listener: () => void) => seat.subscribe(listener), [seat])
+  const getSnapshot = useCallback(() => seat.getSnapshot(), [seat])
+  const apart = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+  return apart ? SKILLS_APART : undefined
 }
 
 interface MnemonBuiltinWorkspaceHostProps extends Pick<MnemonWorkspaceHostProps,
-  'connection' | 'settingsScope' | 'localeRuntime' | 'sourcePageDirectory' | 'configuration' | 'componentChanges' | 'renderSlot' | 't'> {
+  'connection' | 'settingsScope' | 'localeRuntime' | 'sourcePageDirectory' | 'configuration' | 'componentChanges' | 'renderSlot' | 't' | 'skillsScope' | 'skillsPanel'> {
   sessionId: string
+  composer?: MemoryComposer
 }
 
-/** Builtin follows its DSH slot session, never the Sidebar's workspace picker. */
 export function MnemonBuiltinWorkspaceHost(props: MnemonBuiltinWorkspaceHostProps): JSX.Element {
+  useEffect(() => props.composer?.mount(props.sessionId), [props.composer, props.sessionId])
   const subscribeLocale = useCallback((listener: () => void) => props.localeRuntime.subscribe(listener), [props.localeRuntime])
   const getLocale = useCallback(() => props.localeRuntime.getSnapshot(), [props.localeRuntime])
   const locale = useSyncExternalStore(subscribeLocale, getLocale, getLocale)
+  const localeFallbacks = useMemo(() => localeFallbackChain(locale), [locale])
+  const hiddenSourceTypes = useHiddenSourceTypes(props.skillsPanel)
   return <MnemonWorkbench
     connection={props.connection}
     settingsScope={props.settingsScope}
     sessionId={props.sessionId}
+    {...(hiddenSourceTypes === undefined ? {} : { hiddenSourceTypes })}
+    {...(props.skillsScope === undefined ? {} : { skillsScope: props.skillsScope })}
     surface="builtin"
+    headerActions={props.composer === undefined ? undefined : <MemoryComposerToggle composer={props.composer} t={props.t} />}
     t={props.t}
     locale={locale.active}
+    localeFallbacks={localeFallbacks}
     sourcePageDirectory={props.sourcePageDirectory}
     {...(props.configuration === undefined ? {} : { configuration: props.configuration })}
     {...(props.componentChanges === undefined ? {} : { componentChanges: props.componentChanges })}
@@ -83,21 +104,28 @@ export function MnemonBuiltinWorkspaceHost(props: MnemonBuiltinWorkspaceHostProp
   />
 }
 
-/** Shared workspace body; its DSH registration owns Source child-render authority. */
 export function MnemonWorkspaceHost(props: MnemonWorkspaceHostProps): JSX.Element {
   const subscribeLocale = useCallback((listener: () => void) => props.localeRuntime.subscribe(listener), [props.localeRuntime])
   const getLocale = useCallback(() => props.localeRuntime.getSnapshot(), [props.localeRuntime])
+  const mainSessionId = useMnemonSessionId(props.currentSession)
+  const sessionId = Object.hasOwn(props, 'sessionId') ? props.sessionId : mainSessionId
+  const explicitCwd = props.cwd
   const subscribeSessions = useCallback((listener: () => void) => props.sessions.list.subscribe(listener), [props.sessions.list])
-  const getSessions = useCallback(() => props.sessions.list.getSnapshot(), [props.sessions.list])
+  const getSessionCwd = useCallback((): string | null => {
+    const byId = props.sessions.list.getSnapshot().byId as Record<string, { cwd?: string } | undefined>
+    if (explicitCwd !== undefined) return explicitCwd
+    if (sessionId === undefined || !Object.hasOwn(byId, sessionId)) return null
+    return byId[sessionId]?.cwd ?? null
+  }, [explicitCwd, props.sessions.list, sessionId])
   const subscribeWorkspaces = useCallback((listener: () => void) => props.workspaces.list.subscribe(listener), [props.workspaces.list])
   const getWorkspaces = useCallback(() => props.workspaces.list.getSnapshot(), [props.workspaces.list])
   const locale = useSyncExternalStore(subscribeLocale, getLocale, getLocale)
-  const sessions = useSyncExternalStore(subscribeSessions, getSessions, getSessions)
+  const localeFallbacks = useMemo(() => localeFallbackChain(locale), [locale])
+  const currentCwd = useSyncExternalStore(subscribeSessions, getSessionCwd, getSessionCwd) ?? undefined
   const workspaces = useSyncExternalStore(subscribeWorkspaces, getWorkspaces, getWorkspaces)
-  const mainSessionId = useMnemonSessionId(props.currentSession)
+  const hidden = useHiddenSourceTypes(props.skillsPanel)
+  const hiddenSourceTypes = props.focus === undefined ? hidden : undefined
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>()
-  const sessionId = Object.hasOwn(props, 'sessionId') ? props.sessionId : mainSessionId
-  const currentCwd = props.cwd ?? (sessionId === undefined ? undefined : Object.entries(sessions.byId).find(([id]) => id === sessionId)?.[1]?.cwd)
   const effectiveWorkspace = currentCwd === undefined
     ? undefined
     : workspaces.items.find(workspace => normalizePath(workspace.path) === normalizePath(currentCwd))
@@ -126,17 +154,21 @@ export function MnemonWorkspaceHost(props: MnemonWorkspaceHostProps): JSX.Elemen
     {...(resolvedSelectedId === undefined ? {} : { workspaceId: resolvedSelectedId })}
     workspaceSelection={selection}
     active={props.active ?? true}
+    titleBar={props.titleBar === true}
     t={props.t}
     locale={locale.active}
+    localeFallbacks={localeFallbacks}
     sourcePageDirectory={props.sourcePageDirectory}
     {...(props.configuration === undefined ? {} : { configuration: props.configuration })}
     {...(props.componentChanges === undefined ? {} : { componentChanges: props.componentChanges })}
     {...(props.renderSlot === undefined ? {} : { renderSlot: props.renderSlot })}
     {...(props.navigation === undefined ? {} : { onClose: props.navigation.close })}
+    {...(props.focus === undefined ? {} : { focus: props.focus })}
+    {...(hiddenSourceTypes === undefined ? {} : { hiddenSourceTypes })}
+    {...(props.skillsScope === undefined ? {} : { skillsScope: props.skillsScope })}
   />
 }
 
-/** Sidebar presentation in DSH's additive shell.overlay, also without a session. */
 export function MnemonSidebarWorkspaceHost(props: MnemonWorkspaceHostProps & { controller: MnemonWorkspaceController; betterSidebarSeat?: MnemonBetterSidebarSeat; nativeSidebarSeat?: MnemonNativeSidebarSeat }): JSX.Element {
   const state = useSyncExternalStore(props.controller.subscribe, props.controller.getSnapshot, props.controller.getSnapshot)
   const subscribeBetterSidebar = useCallback((listener: () => void) => props.betterSidebarSeat?.subscribe(listener) ?? (() => {}), [props.betterSidebarSeat])
@@ -155,7 +187,9 @@ export function MnemonSidebarWorkspaceHost(props: MnemonWorkspaceHostProps & { c
       const { left, top, width, height } = column.getBoundingClientRect()
       setBounds(previous => previous?.left === left && previous.top === top && previous.width === width && previous.height === height ? previous : { left, top, width, height })
     }
-    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(update)
+    const updateCoalescer = createRafCoalescer(update)
+    const scheduleUpdate = (): void => { updateCoalescer.schedule() }
+    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(scheduleUpdate)
     const detach = (): void => {
       if (column !== undefined) {
         observer?.unobserve(column)
@@ -176,14 +210,17 @@ export function MnemonSidebarWorkspaceHost(props: MnemonWorkspaceHostProps & { c
       }
       update()
     }
+    const connectCoalescer = createRafCoalescer(connect)
     connect()
-    const shell = new MutationObserver(connect)
+    const shell = new MutationObserver(() => { connectCoalescer.schedule() })
     shell.observe(document.body, { childList: true, subtree: true })
-    window.addEventListener('resize', update)
+    window.addEventListener('resize', scheduleUpdate)
     return () => {
+      connectCoalescer.cancel()
+      updateCoalescer.cancel()
       shell.disconnect()
       observer?.disconnect()
-      window.removeEventListener('resize', update)
+      window.removeEventListener('resize', scheduleUpdate)
       detach()
     }
   }, [state.open, props.controller, nativeSidebar?.available])
@@ -208,17 +245,18 @@ export function MnemonSidebarWorkspaceHost(props: MnemonWorkspaceHostProps & { c
     sourcePageDirectory={props.sourcePageDirectory}
     {...(props.configuration === undefined ? {} : { configuration: props.configuration })}
     {...(props.componentChanges === undefined ? {} : { componentChanges: props.componentChanges })}
+    {...(props.skillsScope === undefined ? {} : { skillsScope: props.skillsScope })}
+    {...(props.skillsPanel === undefined ? {} : { skillsPanel: props.skillsPanel })}
     sessionId={betterSidebar.scope.sessionId}
     {...(betterSidebar.scope.cwd === undefined ? {} : { cwd: betterSidebar.scope.cwd })}
     active={betterSidebar.visible}
     t={props.t}
     {...(props.renderSlot === undefined ? {} : { renderSlot: props.renderSlot })}
   />, betterSidebar.target)
-  // Hide the existing DSH subtree so panel navigation retains Source page state.
   return <>
     {betterSidebarView}
     {nativeSidebar?.target !== undefined && nativeSidebar.available && createPortal(<section data-dsh-mnemon-view className={css.nativeWorkspace} hidden={!state.open} aria-label={props.t('tab.label')}>
-      <MnemonWorkspaceHost {...props} active={state.open} />
+      <MnemonWorkspaceHost {...props} active={state.open} titleBar />
     </section>, nativeSidebar.target)}
     {!nativeSidebar?.available && bounds !== undefined && <section data-dsh-mnemon-view hidden={!state.open} className={css.workspacePanel} style={{ ...bounds, display: state.open ? undefined : 'none' }} aria-label={props.t('tab.label')}>
       <MnemonWorkspaceHost {...props} active={state.open} />
@@ -226,25 +264,11 @@ export function MnemonSidebarWorkspaceHost(props: MnemonWorkspaceHostProps & { c
   </>
 }
 
-/** Core-owned sidebar row; presentation state is shared with its DSH seat. */
-export function mountMnemonSidebarLauncher(
-  ctx: MnemonClientContext,
-  t: MnemonTranslate,
-  controller: MnemonWorkspaceController,
-): () => void {
-  if (typeof document === 'undefined' || typeof window === 'undefined') return () => {}
-  const stopEntry = mountMnemonSidebarEntry(controller, t, listener => ctx.locale.subscribe(listener))
-  const stopPanels = coordinateSidebarPanels(controller)
-  return () => { stopPanels(); stopEntry() }
-}
-
-/** Coordinate released peer panels; their DOM flags also cover lost events. */
 export function coordinateSidebarPanels(controller: MnemonWorkspaceController, close: () => void = () => controller.close()): () => void {
   let announcing = false
   const applyActive = (): void => {
     const html = document.documentElement
     if (!controller.getSnapshot().open) { html.removeAttribute(ACTIVE_ATTR); return }
-    // Released Taskboard and SSH only close for each other's event names.
     announcing = true
     try {
       document.dispatchEvent(new CustomEvent(ACTIVATE_EVENT, { detail: 'ssh' }))

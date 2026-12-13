@@ -2,15 +2,23 @@ import { isDefaultSourceInstance, isWorkspaceStorageScope } from './protocol.ts'
 import type { HostConnectionHandle, HostRpcHandler, RpcResult } from './dsh.ts'
 import type { MnemonLifecycle } from './lifecycle.ts'
 import type { LiveMnemonRuntime } from './runtime.ts'
+import type { MnemonGitHubAuth } from './github-auth.ts'
 import { assertParticipation } from './access.ts'
+import { WORKSPACE_MEMORY_EXCLUDED } from './workspace-exclusion.ts'
 import { sourceFailure } from './source-session.ts'
+import { errorMessage } from './error-message.ts'
+import { mainStrategyTypeId } from './main-strategy.ts'
+import { strategyDrives } from './strategy-workflows.ts'
 import { isVersionComponentId, VersionUpdateManager } from './version-updates.ts'
 import type { MemoryCapability, MemoryJsonValue, MemoryOperationScope, MemorySourceManagementInstance, MemorySourceManagementRequest } from '../core/contracts/index.ts'
-import type { CreateMemoryBodyRequest as CreateMemorySpaceRequest, Insight, MemoryBodyCatalog as MemorySpaceCatalog, PreparedMemoryPlacement, RememberRequest } from 'dsh-mnemon-source-memory-spaces/contracts'
+import type { CreateMemorySpaceRequest, Insight, MemorySpaceCatalog, PreparedMemoryPlacement, RememberRequest } from 'dsh-mnemon-source-memory-spaces/contracts'
 import type { RuntimeMemoryMutation } from 'dsh-mnemon-source-runtime/contracts'
 import type { DocumentMutation } from 'dsh-mnemon-source-documents/contracts'
-import { MNEMON_ACTIVATION_CHANNEL, MNEMON_PACK_CHANNEL, MNEMON_READ_CHANNEL, MNEMON_WRITE_CHANNEL, type MemoryCompositionStatus } from './protocol.ts'
-export { MNEMON_ACTIVATION_CHANNEL, MNEMON_PACK_CHANNEL, MNEMON_READ_CHANNEL, MNEMON_WRITE_CHANNEL } from './protocol.ts'
+import { SKILL_ROOT_KINDS } from 'dsh-mnemon-source-skills/contracts'
+import { MNEMON_ACTIVATION_CHANNEL, MNEMON_PACK_CHANNEL, MNEMON_READ_CHANNEL, MNEMON_REVIEW_CHANNEL, MNEMON_SYNC_CHANNEL, MNEMON_WRITE_CHANNEL, type MemoryCompositionStatus, type MnemonPackComponent, type SkillsStatusSummary } from './protocol.ts'
+import { MNEMON_PACK_COMPONENTS } from './protocol.ts'
+import { applyReconcileOperations, selectReconcileOperations, sourceApplier, type MnemonReconcileSessions } from './reconcile.ts'
+export { MNEMON_ACTIVATION_CHANNEL, MNEMON_PACK_CHANNEL, MNEMON_READ_CHANNEL, MNEMON_REVIEW_CHANNEL, MNEMON_SYNC_CHANNEL, MNEMON_WRITE_CHANNEL } from './protocol.ts'
 
 function object(value: unknown): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('payload must be an object')
@@ -24,11 +32,15 @@ function requestedScope(payload: Record<string, unknown>): { workspaceId?: strin
     return value.trim() === '' ? [] : [[key, value.trim()]]
   }))
 }
+function withoutScope(payload: Record<string, unknown>): Record<string, unknown> {
+  const patch = { ...payload }
+  delete patch.sessionId
+  delete patch.workspaceId
+  return patch
+}
 function scoped(runtime: LiveMnemonRuntime, payload: Record<string, unknown>, lifecycle?: MnemonLifecycle) {
   const requested = requestedScope(payload)
   const route = runtime.route(requested)
-  // Browser workspace ids, and sessions whose Agents are not loaded, resolve through the
-  // authenticated DSH registry.
   const workspaceId = route.selectedWorkspace?.path ?? lifecycle?.workspaceRoot(requested.sessionId)
   const scope: MemoryOperationScope = {
     storage: route.graph.config.storageScope,
@@ -39,15 +51,16 @@ function scoped(runtime: LiveMnemonRuntime, payload: Record<string, unknown>, li
 }
 type ScopedRuntime = ReturnType<typeof scoped>
 function requireAligned(runtime: ScopedRuntime): void {
+  if (runtime.participation.excluded) throw new Error(WORKSPACE_MEMORY_EXCLUDED)
   if (!runtime.aligned) throw new Error('the selected memory workspace differs from the current session; align the workbench before running an Agent-backed operation')
 }
 function requireWritable(runtime: ScopedRuntime): void {
+  if (runtime.participation.excluded) throw new Error(WORKSPACE_MEMORY_EXCLUDED)
   if (!runtime.graph.config.writeEnabled) throw new Error('dsh-mnemon is configured read-only (writeEnabled: false)')
 }
 function requireCapability(runtime: ScopedRuntime, typeId: string, capability: MemoryCapability): void {
   assertParticipation(runtime.graph.config, typeId, capability, 'manual')
 }
-/** A memory layer that is off takes no part in reads or writes, management and assistance included. */
 function requireLayerOn(runtime: ScopedRuntime, sourceTypeId: string | undefined): void {
   if (sourceTypeId !== undefined && runtime.graph.config.memoryTopology.layers[sourceTypeId]?.enabled === false) {
     throw new Error(`Memory layer ${sourceTypeId} is off; turn it on to read or change it`)
@@ -56,9 +69,25 @@ function requireLayerOn(runtime: ScopedRuntime, sourceTypeId: string | undefined
 function sourceTypeOf(generation: { sourceInstances(): ReadonlyArray<{ sourceInstanceKey: string; sourceTypeId: string }> } | undefined, sourceInstanceKey: string): string | undefined {
   return generation?.sourceInstances().find(source => source.sourceInstanceKey === sourceInstanceKey)?.sourceTypeId
 }
+function requestedComponents(value: unknown): MnemonPackComponent[] | undefined {
+  if (value === undefined || value === null) return undefined
+  if (!Array.isArray(value) || value.length === 0) throw new Error('components must be a non-empty array')
+  const components = value.map(String) as MnemonPackComponent[]
+  if (new Set(components).size !== components.length || components.some(component => !MNEMON_PACK_COMPONENTS.includes(component))) {
+    throw new Error('components must be one or more of ' + MNEMON_PACK_COMPONENTS.join(', '))
+  }
+  return components
+}
+function requestedLimit(value: unknown): number | undefined {
+  if (value === undefined || value === null) return undefined
+  const limit = typeof value === 'number' ? value : Number(String(value).trim())
+  if (!Number.isInteger(limit) || limit < 1) throw new Error('limit must be a positive integer')
+  return limit
+}
 function success(value: unknown): RpcResult<unknown> { return { ok: true, value } }
 function failure(error: unknown): RpcResult<unknown> {
-  return { ok: false, error: { code: 'internal', message: error instanceof Error ? error.message : String(error), details: {} } }
+  const reason = error instanceof Error ? (error as { reason?: unknown }).reason : undefined
+  return { ok: false, error: { code: 'internal', message: errorMessage(error), details: typeof reason === 'string' ? { reason } : {} } }
 }
 function badRequest(message: string): RpcResult<unknown> {
   return { ok: false, error: { code: 'bad-request', message, details: { issues: [] } } }
@@ -70,15 +99,14 @@ const SPACE_READ_CAPABILITIES: Record<string, MemoryCapability> = {
 }
 const SPACE_WRITE_CAPABILITIES: Record<string, MemoryCapability> = {
   remember: 'write', link: 'link', forget: 'forget', 'body-create': 'write', 'body-update': 'write',
-  'body-delete': 'forget', 'body-merge': 'write', 'provider-service-update': 'maintain',
+  'body-delete': 'forget', 'body-merge': 'write', 'provider-service-update': 'maintain', 'embedding-fill': 'maintain',
 }
 
-// Optional product workflows. They are not Source or Core operations and are
-// advertised only for the exact default instances that this Host coordinates.
 const ASSISTANCE: Record<string, readonly string[]> = {
   'runtime': ['mutate'],
   'documents': ['mutate', 'archive'],
   'memory-spaces': ['agent-search', 'supervise', 'body-create', 'body-metadata-maintain'],
+  'skills': ['skill-draft', 'skill-backtest', 'skill-derive-cases', 'skill-review-now'],
 }
 function assistance(source: MemorySourceManagementInstance, lifecycle?: MnemonLifecycle, runtime?: ScopedRuntime): readonly string[] {
   const controls = source.sourceTypeId === 'memory-spaces' ? ['activation'] : []
@@ -96,10 +124,13 @@ async function catalog(runtime: ScopedRuntime, lifecycle?: MnemonLifecycle) {
 }
 async function compositionStatus(runtime: ScopedRuntime): Promise<MemoryCompositionStatus> {
   const composition = runtime.graph.memoryComposition.inspect()
-  const strategyTypeId = runtime.graph.memoryComposition.current()?.strategy.definition.manifest.typeId
+  const strategy = runtime.graph.memoryComposition.current()?.strategy.definition.manifest
   return {
     serving: composition.servingGenerationId !== undefined,
-    ...(strategyTypeId === undefined ? {} : { strategyTypeId }),
+    ...(strategy === undefined ? {} : { strategyTypeId: strategy.typeId, workflows: {
+      idleReview: strategy.typeId === mainStrategyTypeId(runtime.graph.config) && strategyDrives(strategy, 'idle-review'),
+      runtimeCapacity: strategyDrives(strategy, 'runtime-capacity'),
+    } }),
     evaluation: composition.evaluation, sources: (await catalog(runtime)).sources, configuration: runtime.graph.config.memoryTopology,
   }
 }
@@ -124,7 +155,6 @@ async function assisted(runtime: ScopedRuntime, lifecycle: MnemonLifecycle, type
   if (typeId === 'documents') {
     if (operation === 'archive') {
       requireCapability(runtime, typeId, 'archive')
-      requireCapability(runtime, 'memory-spaces', 'write')
       return lifecycle.archiveDocument(sessionId, String(input.id ?? ''), workspaceRoot, signal)
     }
     if (operation === 'mutate') {
@@ -134,13 +164,12 @@ async function assisted(runtime: ScopedRuntime, lifecycle: MnemonLifecycle, type
       try {
         return await runtime.source(typeId).mutate('mutate', request, signal)
       } catch (error) {
-        // A conversation whose Agent is not loaded makes room as its Agent would:
-        // a task Agent archives the least recently used Document, then writes.
         if (!runtime.aligned || sessionId === '' || !sourceFailure(error, 'document-capacity')) throw error
         return lifecycle.mutateDocumentTask(sessionId, request, workspaceRoot, signal)
       }
     }
   }
+  if (typeId === 'skills') return skillAssistance(runtime, lifecycle, operation, input, signal)
   if (typeId !== 'memory-spaces') throw new Error('unsupported Source assistance operation')
   const source = runtime.source(typeId)
   switch (operation) {
@@ -160,7 +189,6 @@ async function assisted(runtime: ScopedRuntime, lifecycle: MnemonLifecycle, type
       requireAligned(runtime)
       const prepared = await source.read<PreparedMemoryPlacement>('prepare-body-placement', request, signal)
       const body = { name: request.name, description: request.description }
-      // Without a loaded conversation Agent, a task Agent in the same workspace decides.
       const placementDecision = runtime.liveSession
         ? await lifecycle.placeProvider(sessionId, body, prepared, signal)
         : await lifecycle.placeProviderTask(sessionId, body, prepared, workspaceRoot, signal)
@@ -184,6 +212,71 @@ async function assisted(runtime: ScopedRuntime, lifecycle: MnemonLifecycle, type
   }
 }
 
+function optionalString(value: unknown, label: string): string | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string') throw new Error(label + ' must be a string')
+  return value.trim() === '' ? undefined : value.trim()
+}
+
+function modelRoute(input: Record<string, unknown>, missing = 'a draft model needs both provider and model'): { provider: string; model: string } | undefined {
+  const provider = optionalString(input.provider, 'provider')
+  const model = optionalString(input.model, 'model')
+  if (provider === undefined && model === undefined) return undefined
+  if (provider === undefined || model === undefined) throw new Error(missing)
+  return { provider, model }
+}
+
+async function skillAssistance(runtime: ScopedRuntime, lifecycle: MnemonLifecycle, operation: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+  const skills = lifecycle.skills
+  if (skills === undefined) throw new Error('skill evolution is unavailable')
+  const source = runtime.source('skills')
+  const workspaceRoot = runtime.scope.workspaceId
+  switch (operation) {
+    case 'skill-draft': {
+      const root = optionalString(input.targetRoot, 'targetRoot')
+      if (root !== undefined && !(SKILL_ROOT_KINDS as readonly string[]).includes(root)) throw new Error('unknown skill root: ' + root)
+      const suggestionId = optionalString(input.suggestionId, 'suggestionId')
+      const draftId = optionalString(input.draftId, 'draftId')
+      const skill = optionalString(input.skill, 'skill')
+      if (suggestionId === undefined && draftId === undefined && skill === undefined) throw new Error('a draft needs a suggestion, a draft, or a skill')
+      const guidance = optionalString(input.guidance, 'guidance')
+      if (guidance !== undefined && guidance.length > 4_000) throw new Error('guidance is too long (max 4000 characters)')
+      const draftRoute = modelRoute(input)
+      return skills.draft(source, workspaceRoot, {
+        ...(input.backtest === true ? { backtest: true } : {}),
+        ...(suggestionId === undefined ? {} : { suggestionId }), ...(skill === undefined ? {} : { skill }),
+        ...(draftId === undefined ? {} : { draftId }),
+        ...(guidance === undefined ? {} : { guidance }), ...(root === undefined ? {} : { targetRoot: root as never }),
+        ...(draftRoute === undefined ? {} : { route: draftRoute }),
+      })
+    }
+    case 'skill-backtest': {
+      const skillName = optionalString(input.skillName, 'skillName')
+      if (skillName === undefined) throw new Error('skillName is required')
+      const target = object(input.target)
+      if (!['current', 'draft', 'version', 'none'].includes(String(target.kind))) throw new Error('target kind must be current, draft, version or none')
+      const caseIds = input.caseIds === undefined ? undefined : input.caseIds
+      if (caseIds !== undefined && (!Array.isArray(caseIds) || caseIds.some(id => typeof id !== 'string'))) throw new Error('caseIds must be a string array')
+      const runRoute = modelRoute(input, 'a backtest model needs both provider and model')
+      return skills.backtest(source, workspaceRoot, { skillName, target: target as never, ...(caseIds === undefined ? {} : { caseIds: caseIds as string[] }), ...(runRoute === undefined ? {} : { route: runRoute }) })
+    }
+    case 'skill-derive-cases': {
+      const trajectoryId = optionalString(input.trajectoryId, 'trajectoryId')
+      const skillName = optionalString(input.skillName, 'skillName')
+      if (trajectoryId === undefined || skillName === undefined) throw new Error('trajectoryId and skillName are required')
+      const steps = input.steps
+      if (steps !== undefined && (!Array.isArray(steps) || steps.some(step => !Number.isInteger(step)))) throw new Error('steps must be an integer array')
+      return skills.deriveCases(source, workspaceRoot, { trajectoryId, skillName, ...(steps === undefined ? {} : { steps: steps as number[] }) }, signal ?? new AbortController().signal)
+    }
+    case 'skill-review-now': {
+      const sessionId = runtime.scope.sessionId
+      if (sessionId === undefined || !runtime.liveSession) throw new Error('open the conversation to review, and run it once, before reviewing its skills')
+      return lifecycle.reviewSkills(sessionId)
+    }
+    default: throw new Error('unsupported Source assistance operation: ' + operation)
+  }
+}
+
 export function createReadHandler(input: LiveMnemonRuntime, lifecycle?: MnemonLifecycle, versions?: VersionUpdateManager): HostRpcHandler {
   return async (endpoint, rawPayload, signal) => {
     try {
@@ -194,11 +287,11 @@ export function createReadHandler(input: LiveMnemonRuntime, lifecycle?: MnemonLi
       }
       if (endpoint === 'task-agent-models') {
         if (lifecycle === undefined) throw new Error('Mnemon task Agent model directory is unavailable')
-        return success(await lifecycle.taskAgentModels(payload.includeCatalog !== false))
+        const requested = requestedScope(payload)
+        return success(await lifecycle.taskAgentModels(payload.includeCatalog !== false, requested.sessionId))
       }
       const runtime = scoped(input, payload, lifecycle)
       if (Object.hasOwn(SPACE_READ_CAPABILITIES, endpoint)) {
-        // Inspection remains available when model participation is disabled.
         if (SPACE_READ_CAPABILITIES[endpoint] !== 'status') requireCapability(runtime, 'memory-spaces', SPACE_READ_CAPABILITIES[endpoint]!)
         return success(await runtime.source('memory-spaces').read(endpoint, payload, signal))
       }
@@ -235,11 +328,17 @@ export function createReadHandler(input: LiveMnemonRuntime, lifecycle?: MnemonLi
         case 'status':
         case 'status-summary': {
           let documents
-          try { documents = await runtime.source('documents').read('snapshot', null, signal) } catch { /* Optional Source may be unavailable in this scope. */ }
+          try { documents = await runtime.source('documents').read('snapshot', null, signal) } catch { }
           const composition = await compositionStatus(runtime)
-          // Every Memory System page reads this status, so each one can say what a restart would load.
           let restartPending
-          try { restartPending = versions?.restartStatus() } catch { /* The reminder is optional; the status is not. */ }
+          try { restartPending = versions?.restartStatus() } catch { }
+          let skills: SkillsStatusSummary | undefined
+          if (composition.sources.some(source => source.sourceTypeId === 'skills')) {
+            try {
+              const overview = await runtime.source('skills').read<{ counts: { skills: number; pending: number; drafts: number } }>('overview', null, signal)
+              skills = { evolution: lifecycle?.skills?.config().evolution ?? false, skills: overview.counts.skills, waiting: overview.counts.pending + overview.counts.drafts }
+            } catch { }
+          }
           const hasSpaces = composition.sources.some(source => source.sourceTypeId === 'memory-spaces')
           const status = hasSpaces ? await runtime.source('memory-spaces').read<Record<string, unknown>>(endpoint, payload, signal) : {
             healthy: composition.evaluation.state === 'ready', commandFound: false, cliPath: runtime.graph.config.cliPath ?? '',
@@ -248,13 +347,17 @@ export function createReadHandler(input: LiveMnemonRuntime, lifecycle?: MnemonLi
           }
           return success({
             ...status,
+            writeEnabled: !runtime.participation.excluded && status.writeEnabled === true,
             ...(versions === undefined ? {} : { dshMnemonVersion: versions.runningVersion }),
             ...(restartPending === undefined ? {} : { restartPending }),
             ...(lifecycle === undefined ? {} : { lifecycle: lifecycle.snapshot(runtime.scope.sessionId, isWorkspaceStorageScope(runtime.graph.config.storageScope) ? runtime.scope.workspaceId : undefined) }),
             ...(documents === undefined ? {} : { documents }),
+            ...(skills === undefined ? {} : { skills }),
             memorySystem: composition,
             storage: runtime.graph.storage.catalog(runtime.scope.workspaceId),
             workspaceContext: {
+              participation: runtime.participation,
+              workspaces: input.workspaceParticipations(),
               mode: runtime.graph.config.storageScope, selectedRoot: runtime.selectedRoot, effectiveRoot: runtime.effectiveRoot, aligned: runtime.aligned,
               ...(runtime.selectedWorkspace === undefined ? {} : { selectedWorkspace: runtime.selectedWorkspace }),
               ...(runtime.effectiveWorkspace === undefined ? {} : { effectiveWorkspace: runtime.effectiveWorkspace }),
@@ -270,6 +373,9 @@ export function createReadHandler(input: LiveMnemonRuntime, lifecycle?: MnemonLi
           const snapshot = lifecycle.turnActivities(String(payload.sessionId ?? ''))
           return success(endpoint === 'turn-activities' ? snapshot : snapshot.activities.find(activity => activity.turn === Number(payload.turn)) ?? null)
         }
+        case 'skill-activity':
+          if (lifecycle === undefined) throw new Error('Mnemon skill activity is unavailable')
+          return success(await lifecycle.skillActivity(String(payload.sessionId ?? '')))
         case 'assistant-message':
           if (lifecycle === undefined) throw new Error('Mnemon assistant message is unavailable')
           return success(lifecycle.assistantMessage(String(payload.sessionId ?? ''), String(payload.messageId ?? '')))
@@ -381,14 +487,13 @@ export function createWriteHandler(input: LiveMnemonRuntime, lifecycle?: MnemonL
   }
 }
 
-/** Pack data stays inside the selected storage root and DSH authentication. */
-export function createPackHandler(input: LiveMnemonRuntime): HostRpcHandler {
+export function createPackHandler(input: LiveMnemonRuntime, nativeDirectoryPicker: () => boolean = () => false): HostRpcHandler {
   return async (endpoint, rawPayload) => {
     try {
       const payload = object(rawPayload)
       const runtime = scoped(input, payload)
       const manager = runtime.graph.packs
-      if (endpoint === 'target') return success(manager.target())
+      if (endpoint === 'target') return success({ ...manager.target(), nativeDirectoryPicker: nativeDirectoryPicker() })
       if (endpoint === 'export') return success(await manager.exportPack('full'))
       if (endpoint === 'inspect') return success(manager.inspectPack(String(payload.base64 ?? ''), payload.fileName === undefined ? undefined : String(payload.fileName)))
       if (endpoint === 'import') {
@@ -402,20 +507,166 @@ export function createPackHandler(input: LiveMnemonRuntime): HostRpcHandler {
   }
 }
 
-export function registerRpc(connection: HostConnectionHandle, input: LiveMnemonRuntime, lifecycle?: MnemonLifecycle, versions?: VersionUpdateManager): {
+function githubAuth(input: LiveMnemonRuntime): MnemonGitHubAuth {
+  const auth = input.sync.github()
+  if (auth === undefined) throw new Error('GitHub sign-in is unavailable in this DSH Host')
+  return auth
+}
+
+export function createSyncHandler(input: LiveMnemonRuntime, onConfigured?: () => void): HostRpcHandler {
+  return async (endpoint, rawPayload, signal) => {
+    try {
+      const payload = object(rawPayload)
+      const runtime = scoped(input, payload)
+      const sync = runtime.graph.sync
+      const notifyAutoBackup = (): void => {
+        if (onConfigured !== undefined && sync.settings().directory() === input.sync.settings().directory()) onConfigured()
+      }
+      if (endpoint === 'status') return success(await sync.status(signal))
+      if (endpoint === 'configure') {
+        requireWritable(runtime)
+        const view = await sync.configure(withoutScope(payload))
+        notifyAutoBackup()
+        return success(view)
+      }
+      if (endpoint === 'push') {
+        requireWritable(runtime)
+        if (payload.confirmed !== true) throw new Error('Publishing the sync branch requires confirmation')
+        const result = await sync.push({ ...(payload.message === undefined ? {} : { message: payload.message }), ...(signal === undefined ? {} : { signal }) })
+        if (result.pushed || !result.committed) notifyAutoBackup()
+        return success(result)
+      }
+      if (endpoint === 'preview') return success(await sync.preview(signal))
+      if (endpoint === 'backups') {
+        const limit = requestedLimit(payload.limit)
+        return success(await sync.backups(limit === undefined ? {} : { limit }, signal))
+      }
+      if (endpoint === 'diff') return success(await sync.diff(signal))
+      if (endpoint === 'github-status') return success(await githubAuth(input).status())
+      if (endpoint === 'github-start') {
+        requireWritable(runtime)
+        return success(await githubAuth(input).start(signal))
+      }
+      if (endpoint === 'github-poll') {
+        requireWritable(runtime)
+        return success(await githubAuth(input).poll(signal))
+      }
+      if (endpoint === 'github-cancel') {
+        requireWritable(runtime)
+        return success(await githubAuth(input).cancel())
+      }
+      if (endpoint === 'github-signout') {
+        requireWritable(runtime)
+        return success(await githubAuth(input).signOut())
+      }
+      if (endpoint === 'github-repositories') return success(await githubAuth(input).repositories(signal))
+      if (endpoint === 'github-create') {
+        requireWritable(runtime)
+        return success(await githubAuth(input).create(payload.name, payload.private, signal))
+      }
+      if (endpoint === 'pull') {
+        requireWritable(runtime)
+        if (payload.confirmed !== true) throw new Error('Importing the remote Mnemon payload requires confirmation')
+        const components = requestedComponents(payload.components)
+        const result = await sync.pull({
+          mode: 'merge',
+          ...(components === undefined ? {} : { components }),
+          ...(payload.revive === true ? { revive: true } : {}),
+          ...(signal === undefined ? {} : { signal }),
+        })
+        notifyAutoBackup()
+        if ((await catalog(runtime)).sources.some(source => source.sourceTypeId === 'memory-spaces')) await runtime.source('memory-spaces').mutate('reload', {})
+        return success(result)
+      }
+      return badRequest('unknown sync endpoint: ' + endpoint)
+    } catch (error) { return failure(error) }
+  }
+}
+export function createReviewHandler(input: LiveMnemonRuntime, lifecycle?: MnemonLifecycle): HostRpcHandler {
+  return async (endpoint, rawPayload, signal) => {
+    try {
+      const payload = object(rawPayload)
+      const runtime = scoped(input, payload, lifecycle)
+      const ledger = runtime.graph.reviews
+      if (endpoint === 'view') return success(ledger.view())
+      if (endpoint !== 'opinion' && endpoint !== 'decide' && endpoint !== 'reopen' && endpoint !== 'reconcile' && endpoint !== 'apply') {
+        return badRequest('unknown review endpoint: ' + endpoint)
+      }
+      requireWritable(runtime)
+      if (endpoint === 'opinion') {
+        const author = payload.author === 'agent' ? 'agent' : 'user'
+        return success(await ledger.withExclusive(() => ledger.addOpinion(String(payload.id ?? ''), author, String(payload.text ?? ''))))
+      }
+      if (endpoint === 'decide') {
+        const status = payload.status === 'rejected' ? 'rejected' : 'accepted'
+        return success(await ledger.withExclusive(() => ledger.decide(String(payload.id ?? ''), status)))
+      }
+      if (endpoint === 'reopen') {
+        return success(await ledger.withExclusive(() => ledger.reopen(String(payload.id ?? ''))))
+      }
+      if (endpoint === 'reconcile') {
+        if (lifecycle === undefined) throw new Error('Mnemon memory reconciliation is unavailable')
+        const guidance = payload.guidance
+        if (guidance !== undefined && typeof guidance !== 'string') throw new Error('the reconciliation guidance must be a string')
+        return success(await lifecycle.reconcile(runtime.graph, runtime.scope, signal ?? new AbortController().signal, guidance === undefined ? {} : { guidance }))
+      }
+      if (lifecycle === undefined) throw new Error('Mnemon memory reconciliation is unavailable')
+      const appliedResult = await ledger.withExclusive(async () => {
+        const entry = ledger.get(String(payload.id ?? ''))
+        if (entry === undefined) throw new Error('unknown review entry: ' + String(payload.id ?? ''))
+        if (entry.status !== 'accepted') throw new Error('accept the review before applying it: ' + entry.id)
+        const selection = payload.operations
+        if (selection !== undefined && (!Array.isArray(selection) || selection.some(index => typeof index !== 'number'))) {
+          throw new Error('the operations to apply must be a list of operation indexes')
+        }
+        const chosen = selection as number[] | undefined
+        const pending = selectReconcileOperations(entry.operations, chosen).filter(index => !(entry.appliedOperations ?? []).includes(index))
+        if (pending.length === 0) {
+          throw new Error('every operation in this review has already run: ' + entry.id)
+        }
+        const selectedOps = pending.map(index => entry.operations[index]!)
+        if (selectedOps.some(operation => operation.kind !== 'document-archive')) {
+          requireCapability(runtime, 'runtime', 'write')
+        }
+        if (selectedOps.some(operation => operation.kind === 'document-archive')) {
+          requireCapability(runtime, 'documents', 'archive')
+        }
+        const sessions: MnemonReconcileSessions = {
+          runtime: runtime.source('runtime'),
+          documents: runtime.source('documents'),
+        }
+        const outcome = await applyReconcileOperations(entry.operations, sourceApplier(sessions), signal ?? new AbortController().signal, pending)
+        const failure = outcome.failures.length === 0 ? undefined : outcome.failures.join('; ')
+        const applied = ledger.applied(entry.id, failure, pending.slice(0, outcome.applied))
+        if (failure !== undefined) throw new Error(failure)
+        return { entry: applied, applied: outcome.applied, failures: outcome.failures }
+      })
+      if ((await catalog(runtime)).sources.some(source => source.sourceTypeId === 'memory-spaces')) await runtime.source('memory-spaces').mutate('reload', {})
+      return success(appliedResult)
+    } catch (error) { return failure(error) }
+  }
+}
+
+export function registerRpc(connection: HostConnectionHandle, input: LiveMnemonRuntime, lifecycle?: MnemonLifecycle, versions?: VersionUpdateManager, onSyncConfigured?: () => void, nativeDirectoryPicker?: () => boolean): {
   read: HostRpcHandler
   activation: HostRpcHandler
   write: HostRpcHandler
   pack: HostRpcHandler
+  sync: HostRpcHandler
+  review: HostRpcHandler
 } {
   const versionManager = versions ?? new VersionUpdateManager({ mnemonCliPath: () => input.config.cliPath })
   const readHandler = createReadHandler(input, lifecycle, versionManager)
   const activationHandler = createActivationHandler(input)
   const writeHandler = createWriteHandler(input, lifecycle, versionManager)
-  const packHandler = createPackHandler(input)
+  const syncHandler = createSyncHandler(input, onSyncConfigured)
+  const reviewHandler = createReviewHandler(input, lifecycle)
+  const packHandler = createPackHandler(input, nativeDirectoryPicker)
   connection.rpc.handle(MNEMON_READ_CHANNEL, readHandler)
   connection.rpc.handle(MNEMON_ACTIVATION_CHANNEL, activationHandler)
   connection.rpc.handle(MNEMON_WRITE_CHANNEL, writeHandler)
   connection.rpc.handle(MNEMON_PACK_CHANNEL, packHandler)
-  return { read: readHandler, activation: activationHandler, write: writeHandler, pack: packHandler }
+  connection.rpc.handle(MNEMON_SYNC_CHANNEL, syncHandler)
+  connection.rpc.handle(MNEMON_REVIEW_CHANNEL, reviewHandler)
+  return { read: readHandler, activation: activationHandler, write: writeHandler, pack: packHandler, sync: syncHandler, review: reviewHandler }
 }

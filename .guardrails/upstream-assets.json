@@ -1,10 +1,11 @@
 {
-  "upstreamCommit": "2296898d",
+  "upstreamCommit": "d37f9d8c173dcdeff6465d5ac255c9a9a2a7c497",
   "sha256": {
-    "docs/assets/webui-v0.5.19/en/plugins.gif": "cf0624f771c297317d5a3f30eb535b9fbd26110c13d416cf1eba01e86dc5c247",
-    "docs/assets/webui-v0.5.19/en/save.gif": "d1ca13e98bdd18c3b0c4a0880a460b8fa43a88de5ec54ccf9b82832f7e543d8d",
-    "docs/assets/webui-v0.5.4/en/demo.mp4": "2b774a3de3af666158430d81c7ef2ddb5b78fd60f30e95b46bdce6094c0093c5",
-    "docs/assets/webui-v0.5.4/zh-CN/demo.mp4": "ba52e708186388487e305a000708f4789115db7e12ceda8a79c414f9bc539591",
-    "docs/pr-assets/issue-259-windows-git-console/windows-evidence.tar.gz": "f976d55ec68f6b18322e2c9e7b391f3a9d4ab4c965f15db9da6a60ff3a996dea"
+    "docs/assets/webui/en/memory.gif": "18cabc0dc0d80a7997dcbe663e85682cf0ecff8f4eac4135f9c1ede0d7a9dc83",
+    "docs/assets/webui/en/plugins.gif": "b45805232c411592b80c8f5ff8a85c0964faff1702ca712e751e0c3887f98d54",
+    "docs/assets/webui/en/save.gif": "be74f8a2d64b87574b929f28d1dc6ac1c0e5bb86940a7ae2c6ff1d09c0fadc80",
+    "docs/assets/webui/zh-CN/memory.gif": "6b024b2395a90d2c9e06f7396a5a5a6403f0403fa2227e17cb7aa02f16d0490f",
+    "docs/assets/webui/zh-CN/plugins.gif": "bee577a82ef9197fc1683eaf223496f3280db8f3ecef34f0779c0fb28eefaf61",
+    "docs/assets/webui/zh-CN/save.gif": "10697cf6f04a9167cac205ef782c9e685b4b408689591a1f9f553e19da4747a9"
   }
 }

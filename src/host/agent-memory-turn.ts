@@ -1,13 +1,16 @@
 import { resolve } from 'node:path'
-import type { MemoryOperationScope } from '../core/contracts/index.ts'
+import { DEFAULT_MEMORY_VIEW_BUDGET, type MemoryOperationScope } from '../core/contracts/index.ts'
 import { isMemoryCompositionUnavailable } from '../core/generation.ts'
 import type { ComposableMemoryTurn } from '../core/turns.ts'
-import type { HostAgent } from './dsh.ts'
+import type { HostAgent, HostSession } from './dsh.ts'
+import { bm25View } from './bm25-recall.ts'
+import { memorySnapshotState } from './memory-snapshot-state.ts'
+import type { SnapshotAuthority } from './snapshot-compaction.ts'
+import { findSessionEvent, sessionEvents, sessionLength } from './session-events.ts'
 import { agentScope, type MnemonAgentRuntimeSource, type MnemonRuntimeGraph } from './runtime.ts'
 import { inspectMemoryView, modelMemoryWake } from './view-presentation.ts'
 import type { MemoryViewInspection } from './view-protocol.ts'
 
-/** Host-owned authority captured before a child activation starts executing. */
 export interface DelegatedMemoryView {
   readonly graph: MnemonRuntimeGraph
   readonly scope: MemoryOperationScope
@@ -21,24 +24,50 @@ export interface PinnedAgentMemoryTurn {
   release(): void
 }
 
-/** The durable log, not a parent session id, identifies the executing turn. */
-export function openAgentTurn(agent: HostAgent): number | undefined {
-  let open: number | undefined
-  for (const event of agent.session.snapshotEvents()) {
-    const turn = typeof event.data.turn === 'number' ? event.data.turn : undefined
-    if (event.type === 'turn/start' && turn !== undefined) open = turn
-    else if (event.type === 'turn/end' && turn === open) open = undefined
+interface SessionPosition {
+  offset: number
+  lastSeq: number | undefined
+  turn: number | undefined
+  step: { turn: number; step: number } | undefined
+}
+const positions = new WeakMap<HostSession, SessionPosition>()
+
+function sessionPosition(session: HostSession): SessionPosition {
+  const end = sessionLength(session)
+  let position = positions.get(session)
+  if (position === undefined || end < position.offset || (position.offset > 0 && session.eventAt(position.offset - 1)?.seq !== position.lastSeq)) {
+    const boundary = findSessionEvent(session, event => event.type === 'turn/start' || event.type === 'turn/end')
+    position = { offset: boundary?.seq ?? end, lastSeq: boundary === undefined && end > 0 ? session.eventAt(end - 1)?.seq : undefined, turn: undefined, step: undefined }
+    positions.set(session, position)
   }
-  return open
+  for (const event of sessionEvents(session, position.offset, end)) {
+    if (event.type === 'turn/start') {
+      position.turn = typeof event.data.turn === 'number' ? event.data.turn : undefined
+      position.step = undefined
+    } else if (event.type === 'turn/end' && event.data.turn === position.turn) {
+      position.turn = undefined; position.step = undefined
+    } else if (event.type === 'step/start' && position.turn !== undefined && event.data.turn === position.turn && typeof event.data.step === 'number') {
+      position.step = { turn: position.turn, step: event.data.step }
+    } else if (event.type === 'step/end' && position.step?.turn === event.data.turn && position.step?.step === event.data.step) {
+      position.step = undefined
+    }
+    position.offset++
+    position.lastSeq = event.seq
+  }
+  return position
 }
 
-/**
- * One Agent owns each turn pin. A child additionally retains its delegation
- * across parent completion, collection, and runtime swaps until it is disposed.
- */
+export function openAgentTurn(agent: HostAgent): number | undefined {
+  return sessionPosition(agent.session).turn
+}
+
+export function openAgentStep(agent: HostAgent): { turn: number; step: number } | undefined {
+  const step = sessionPosition(agent.session).step
+  return step === undefined ? undefined : { ...step }
+}
+
 export class AgentMemoryTurn {
   private pinned: PinnedAgentMemoryTurn | undefined
-  /** A turn that runs without memory because no composition was serving when it began. */
   private unavailable: { turn: number; reason: string } | undefined
   private warned: string | undefined
   private pending: { turn: number; generation: number; controller: AbortController; result: Promise<void> } | undefined
@@ -47,12 +76,15 @@ export class AgentMemoryTurn {
   private lastInspection: MemoryViewInspection | undefined
   private lastWorkspace: string | undefined
   private readonly releaseDelegation: (() => void) | undefined
+  private readonly includeRuntime: boolean
 
   constructor(
     private readonly agent: HostAgent,
-    private readonly runtime: Pick<MnemonAgentRuntimeSource, 'forAgent' | 'executions'>,
+    private readonly runtime: Pick<MnemonAgentRuntimeSource, 'config' | 'forAgent' | 'executions' | 'memoryParticipation'>,
     private readonly delegation?: DelegatedMemoryView,
+    private readonly independent = false,
   ) {
+    this.includeRuntime = delegation === undefined || runtime.config.runtimeMemory.inheritToSubagents
     if (delegation === undefined) return
     this.releaseDelegation = runtime.executions.retain(agent, delegation)
   }
@@ -61,7 +93,11 @@ export class AgentMemoryTurn {
     return this.pinned
   }
 
-  /** Why the current turn has no View, when memory could not be composed for it. */
+  modelWake() {
+    const pinned = this.pinned
+    return pinned === undefined ? undefined : modelMemoryWake(pinned.graph, pinned.context, this.includeRuntime, this.agent)
+  }
+
   get unavailableReason(): string | undefined {
     return this.unavailable?.reason
   }
@@ -74,7 +110,6 @@ export class AgentMemoryTurn {
 
   clearInspection(): void { this.lastInspection = undefined; this.lastWorkspace = undefined }
 
-  /** Capture now; descendants must not resolve a later parent turn on demand. */
   delegate(): DelegatedMemoryView {
     if (this.closed) throw new Error('memory Agent lifetime has ended')
     if (this.pinned !== undefined) {
@@ -82,12 +117,34 @@ export class AgentMemoryTurn {
     }
     if (this.delegation !== undefined) return this.delegation
     const graph = this.runtime.forAgent(this.agent)
-    // Explicit Host background operations have no model turn to inherit. Their
-    // child creates a fresh scoped View, never a historical owner-latest View.
     return { graph, scope: agentScope(this.agent, graph.config) }
   }
 
+  get excluded(): boolean { return this.runtime.memoryParticipation?.(this.agent).excluded === true }
+
+  async snapshotAuthority(signal?: AbortSignal): Promise<SnapshotAuthority | undefined> {
+    if (this.closed || this.excluded || !this.runtime.config.lifecycleEnabled) return undefined
+    try {
+      const graph = this.runtime.forAgent(this.agent, { independent: true })
+      const lease = graph.memoryComposition.acquire()
+      try {
+        const view = await lease.generation.compose({
+          scope: agentScope(this.agent, graph.config), scenario: 'agent.root-turn', budget: { ...DEFAULT_MEMORY_VIEW_BUDGET },
+        }, signal)
+        if (this.closed || this.excluded || !this.runtime.config.lifecycleEnabled
+          || this.runtime.forAgent(this.agent, { independent: true }) !== graph
+          || graph.memoryComposition.current() !== lease.generation) return undefined
+        const recall = (this.runtime.config.runtimeMemory.bm25Recall || this.runtime.config.runtimeMemory.indexPush) ? bm25View(view) : undefined
+        return { state: memorySnapshotState(recall?.view ?? view, this.runtime.config.runtimeMemory.snapshotRefresh, this.agent), recall }
+      } finally { lease.release() }
+    } catch {
+      signal?.throwIfAborted()
+      return undefined
+    }
+  }
+
   async begin(turn: number, signal?: AbortSignal): Promise<void> {
+    if (this.excluded) { this.end(); return }
     if (this.closed) throw new Error('memory Agent lifetime has ended')
     signal?.throwIfAborted()
     if (this.pinned?.turn === turn || this.unavailable?.turn === turn) return
@@ -98,9 +155,7 @@ export class AgentMemoryTurn {
     const abort = () => controller.abort(signal!.reason)
     signal?.addEventListener('abort', abort, { once: true })
     const result = this.pin(turn, generation, controller.signal).catch((error: unknown) => {
-      // Memory is optional for a conversation. With no composition serving,
-      // the turn runs without a View: nothing revives a disabled policy, and
-      // the turn itself does not fail. It stays that way until the turn ends.
+      if (this.excluded) { this.clearInspection(); return }
       if (!isMemoryCompositionUnavailable(error) || this.closed || this.generation !== generation) throw error
       this.unavailable = { turn, reason: error.message }
       this.clearInspection()
@@ -135,12 +190,12 @@ export class AgentMemoryTurn {
   }
 
   private async pin(turn: number, generation: number, signal: AbortSignal): Promise<void> {
-    const execution = await this.runtime.executions.turn(this.agent, turn, signal, this.delegation)
+    const execution = await this.runtime.executions.turn(this.agent, turn, signal, this.delegation, this.independent)
     const { graph, context } = execution
     try {
       if (this.closed || this.generation !== generation) throw new Error('memory turn ended during View preparation')
       signal?.throwIfAborted()
-      const inspection = inspectMemoryView(graph.memoryComposition.generation(context.view.runtimeGeneration)!, context.view, 'active', turn, modelMemoryWake(graph, context).text)
+      const inspection = inspectMemoryView(graph.memoryComposition.generation(context.view.runtimeGeneration)!, context.view, 'active', turn, modelMemoryWake(graph, context, this.includeRuntime, this.agent).text)
       this.pinned = { turn, graph, context, release: execution.release }
       this.warned = undefined
       this.lastInspection = inspection

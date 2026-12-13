@@ -1,9 +1,9 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ProcessRunner } from '../src/host/process.ts'
-import { compareVersions, VersionUpdateManager, type DshBundleChange, type DshBundleInstaller } from "../src/host/version-updates.ts"
+import { compareVersions, VersionUpdateManager, type DshBundleChange, type DshBundleInstaller, type DshPluginCommand } from "../src/host/version-updates.ts"
 
 const temporary: string[] = []
 
@@ -385,7 +385,7 @@ describe('VersionUpdateManager', () => {
     writeFileSync(shim, '@"%dp0%\\node_modules\\@mnemon-dev\\mnemon\\bin\\mnemon.js" %*')
     const manager = new VersionUpdateManager({ ...f.options, mnemonCliPath: () => shim, resolveExecutable: name => name === shim ? shim : name === 'npm' ? '/fake/npm' : undefined })
     await expect(manager.update('mnemon')).resolves.toMatchObject({ updated: true })
-    expect(f.run).toHaveBeenCalledWith(process.execPath, [f.launcher, 'update'], expect.any(Object))
+    expect(f.run).toHaveBeenCalledWith(process.execPath, [realpathSync(f.launcher), 'update'], expect.any(Object))
   })
 
   it('rejects an npm update that leaves the active CLI at the old version', async () => {
@@ -417,7 +417,7 @@ describe('VersionUpdateManager', () => {
     expect((await manager.check()).components.find(item => item.id === 'mnemon')).toMatchObject({ current: '0.2.8', installMode: 'npm', updateSupported: true, updateHint: 'npm' })
     expect((await manager.check()).components.map(item => item.id)).toEqual(['dsh-mnemon', 'mnemon'])
     await expect(manager.update('mnemon')).resolves.toMatchObject({ previousVersion: '0.2.8', currentVersion: '0.2.9', updated: true })
-    const launcher = windowsShims ? f.launcher : realpathSync(f.launcher)
+    const launcher = realpathSync(f.launcher)
     const nodeCalls = f.run.mock.calls.filter(([command]) => command === process.execPath)
       // Windows preserves an inherited environment key's original casing.
       .map(([, args, options]) => ({ args, timeoutMs: options.timeoutMs, runAsNode: options.env?.ELECTRON_RUN_AS_NODE,
@@ -503,7 +503,7 @@ describe('VersionUpdateManager', () => {
 })
 
 describe('Starter updates through DSH\'s plugin manager', () => {
-  function profileFixture(options: { pnpm?: boolean; installer?: Partial<DshBundleInstaller> | null; runningProfile?: (profile: string) => string | undefined; packageManager?: boolean; gate?: Promise<void>; added?: Record<string, { bundle: boolean }> } = {}) {
+  function profileFixture(options: { pnpm?: boolean; installer?: Partial<DshBundleInstaller> | null; runningProfile?: (profile: string) => string | undefined; packageManager?: boolean; gate?: Promise<void>; added?: Record<string, { bundle: boolean }>; pluginCommand?: DshPluginCommand | null; platform?: NodeJS.Platform } = {}) {
     const profile = directory('dsh-profile')
     const packageRoot = join(profile, 'node_modules', 'dsh-mnemon')
     mkdirSync(packageRoot, { recursive: true })
@@ -548,6 +548,9 @@ describe('Starter updates through DSH\'s plugin manager', () => {
         // By default the launcher supplies the package manager, as the desktop app does.
         return dir === undefined ? undefined : { dir, packageManager: options.packageManager ?? true }
       },
+      // null stands for a DSH whose installation exports no plugin command.
+      ...(options.pluginCommand === undefined ? {} : { pluginCommand: async () => options.pluginCommand ?? undefined }),
+      ...(options.platform === undefined ? {} : { platform: options.platform }),
     })
     const starter = async () => (await manager.check()).components.find(component => component.id === 'dsh-mnemon')
     /** What `dsh plugin add <name>@<version>` leaves: the profile record and the package. */
@@ -621,6 +624,61 @@ describe('Starter updates through DSH\'s plugin manager', () => {
     await expect(f.starter()).resolves.toMatchObject({ updateSupported: true, updateHint: 'pnpm' })
     await expect(f.manager.update('dsh-mnemon')).resolves.toMatchObject({ updated: true, currentVersion: '0.5.22' })
     expect(f.run).toHaveBeenCalledWith('/fake/pnpm', ['add', 'dsh-mnemon@0.5.22', '--save-exact'], expect.objectContaining({ cwd: f.profile }))
+  })
+
+  // DSH 0.2.1 with hot reload: another version replaces an installed package only after it is removed.
+  const refusesInstalled = () => vi.fn(async (): Promise<DshBundleChange> => ({ application: 'failed', error: { code: 'already-installed' } }))
+
+  it('replaces the Starter through DSH\'s own plugin command where DSH refuses to install over it', async () => {
+    let f!: ReturnType<typeof profileFixture>
+    // `dsh plugin add` records the exact version in the profile and links the new package.
+    const command = vi.fn<DshPluginCommand>(async () => { f.installedByDsh('dsh-mnemon', '0.5.22'); return { exitCode: 0, output: 'Packages: +1\nDone\n', logPath: '/profile/.plugin-manager/logs/1/pnpm.log' } })
+    const installBundle = refusesInstalled()
+    f = profileFixture({ installer: { installBundle }, pluginCommand: command })
+    await expect(f.manager.update('dsh-mnemon')).resolves.toMatchObject({ updated: true, previousVersion: '0.5.21', currentVersion: '0.5.22', restartRequired: true, output: 'Packages: +1\nDone' })
+    expect(installBundle).toHaveBeenCalledExactlyOnceWith('dsh-mnemon@0.5.22', { enabled: false })
+    expect(command).toHaveBeenCalledExactlyOnceWith(['add', 'dsh-mnemon@0.5.22', '--save-exact'])
+    expect(f.run).not.toHaveBeenCalled()
+    expect(f.manager.restartStatus()).toEqual({ running: '0.5.21', installed: '0.5.22' })
+  })
+
+  it('replaces a Strategy the profile added on its own the same way', async () => {
+    let f!: ReturnType<typeof profileFixture>
+    const command = vi.fn<DshPluginCommand>(async () => { f.installedByDsh('dsh-mnemon-strategy-general', '0.5.22'); return { exitCode: 0, output: '' } })
+    f = profileFixture({ installer: { installBundle: refusesInstalled() }, pluginCommand: command, added: { 'dsh-mnemon-strategy-general': { bundle: true } } })
+    await expect(f.manager.update('dsh-mnemon-strategy-general')).resolves.toMatchObject({ updated: true, currentVersion: '0.5.22', restartRequired: true })
+    expect(command).toHaveBeenCalledExactlyOnceWith(['add', 'dsh-mnemon-strategy-general@0.5.22', '--save-exact'])
+  })
+
+  it('names the DSH a release needs where DSH\'s plugin command refuses it as incompatible', async () => {
+    const command = vi.fn<DshPluginCommand>(async () => ({
+      exitCode: 1, output: 'dsh: dsh-mnemon@0.5.22 is incompatible', logPath: '/profile/.plugin-manager/logs/2/pnpm.log',
+      // DSH 0.2.1 names what the release requires: `engines.dsh` where it states one, else each DSH peer.
+      incompatible: [{ runtimeVersion: '0.2.1-rc.1', requirements: { 'engines.dsh': '^0.3.0', '@deepseek-ai/dsh-app-boot': '^0.3.0' } }],
+    }))
+    const f = profileFixture({ installer: { installBundle: refusesInstalled() }, pluginCommand: command })
+    await expect(f.manager.update('dsh-mnemon')).rejects.toThrow('DSH could not install dsh-mnemon@0.5.22: incompatible-version (requires DSH ^0.3.0, @deepseek-ai/dsh-app-boot ^0.3.0; this DSH is 0.2.1-rc.1)')
+    // DSH restored the profile, so this Host still runs and records the version it had.
+    expect(f.manager.currentDshMnemonVersion).toBe('0.5.21')
+    expect(f.manager.restartStatus()).toBeUndefined()
+  })
+
+  it('reports the error line and the log of a plugin command that fails', async () => {
+    const command = vi.fn<DshPluginCommand>(async () => ({
+      exitCode: 1, kind: 'network', logPath: '/profile/.plugin-manager/logs/3/pnpm.log',
+      output: ' WARN  GET https://registry.npmjs.org/dsh-mnemon error (ECONNRESET). Will retry.\n ERR_PNPM_META_FETCH_FAIL  GET https://registry.npmjs.org/dsh-mnemon: request failed\n',
+    }))
+    const f = profileFixture({ installer: { installBundle: refusesInstalled() }, pluginCommand: command })
+    await expect(f.manager.update('dsh-mnemon')).rejects.toThrow('DSH could not install dsh-mnemon@0.5.22: operation-error (network: ERR_PNPM_META_FETCH_FAIL  GET https://registry.npmjs.org/dsh-mnemon: request failed); log: /profile/.plugin-manager/logs/3/pnpm.log')
+    expect(f.manager.currentDshMnemonVersion).toBe('0.5.21')
+  })
+
+  it('names the command to run where DSH refuses and offers no plugin command', async () => {
+    const f = profileFixture({ pnpm: true, installer: { installBundle: refusesInstalled() }, pluginCommand: null })
+    await expect(f.manager.update('dsh-mnemon')).rejects.toThrow('This DSH does not install over an installed plugin and offers no plugin command here; quit DSH, run `dsh plugin --profile desktop add dsh-mnemon@0.5.22`, then start DSH again')
+    // A pnpm on PATH does not stand in for DSH's checks.
+    expect(f.run).not.toHaveBeenCalled()
+    expect(f.manager.currentDshMnemonVersion).toBe('0.5.21')
   })
 
   it('reports DSH\'s failure reason and keeps the known version', async () => {
@@ -703,7 +761,7 @@ describe('Starter updates through DSH\'s plugin manager', () => {
     // DSH restores the profile record when an install fails; files it downloaded can stay.
     const f = profileFixture({ installer: { installBundle: vi.fn(async (): Promise<DshBundleChange> => {
       json(join(f.profile, 'node_modules', 'dsh-mnemon', 'package.json'), { name: 'dsh-mnemon', version: '0.5.22' })
-      return { application: 'failed', error: { code: 'incompatible-version', incompatible: [{ runtimeVersion: '0.1.7-rc.2', peers: { '@deepseek-ai/dsh': '^0.2.0' } }] } }
+      return { application: 'failed', error: { code: 'incompatible-version', incompatible: [{ runtimeVersion: '0.2.0-rc.2', peers: { '@deepseek-ai/dsh': '^0.3.0' } }] } }
     }) } })
     await expect(f.manager.update('dsh-mnemon')).rejects.toThrow('incompatible-version')
     await expect(f.starter()).resolves.toMatchObject({ current: '0.5.21', latest: '0.5.22', outdated: true, restartRequired: false })
@@ -738,5 +796,140 @@ describe('Starter updates through DSH\'s plugin manager', () => {
     } })
     await expect(f.manager.update('dsh-mnemon')).rejects.toThrow('did not install the requested version 0.5.22; found 0.5.21')
     expect(f.manager.currentDshMnemonVersion).toBe('0.5.21')
+  })
+
+  it('preserves the working Windows installation when its update backup cannot be captured (#723)', async () => {
+    const command = vi.fn<DshPluginCommand>()
+    const f = profileFixture({ platform: 'win32', installer: { installBundle: refusesInstalled() }, pluginCommand: command })
+    mkdirSync(join(f.profile, 'pnpm-lock.yaml'))
+    await expect(f.manager.update('dsh-mnemon')).rejects.toThrow(/Could not back up.+No installation files were changed.+Quit DSH completely/u)
+    expect(command).not.toHaveBeenCalled()
+    expect(f.manager.currentDshMnemonVersion).toBe('0.5.21')
+  })
+
+  it('keeps nonempty Windows directories intact after a missing manifest and a locked update (#723)', async () => {
+    const f = profileFixture({
+      platform: 'win32',
+      installer: { installBundle: vi.fn(async () => {
+        const pkgDir = join(f.profile, 'node_modules', 'dsh-mnemon')
+        json(join(f.profile, 'package.json'), { name: 'dsh-profile-desktop', dependencies: { 'dsh-mnemon': '0.5.22' } })
+        rmSync(join(pkgDir, 'package.json'))
+        return { application: 'failed', error: { code: 'operation-error', diagnostic: 'ERR_PNPM_EPERM' } } as const
+      }) },
+    })
+    const remainingFile = join(f.profile, 'node_modules', 'dsh-mnemon', 'keep.js')
+    writeFileSync(remainingFile, 'keep these bytes')
+    const failure = await f.manager.update('dsh-mnemon').catch(error => error)
+    expect(failure).toBeInstanceOf(Error)
+    expect(failure.message).toContain('Quit DSH completely')
+    const backupPath = /Previous package backup: (.+)\. Quit DSH completely/u.exec(failure.message)?.[1]
+    expect(backupPath).toBeDefined()
+    try {
+      expect(readFileSync(join(backupPath!, 'keep.js'), 'utf8')).toBe('keep these bytes')
+    } finally {
+      rmSync(dirname(backupPath!), { recursive: true, force: true })
+    }
+    expect(readFileSync(remainingFile, 'utf8')).toBe('keep these bytes')
+    expect(f.manager.currentDshMnemonVersion).toBe('0.5.21')
+  })
+
+  it('leaves the non-Windows update path independent of Windows backup files', async () => {
+    const f = profileFixture({ platform: 'linux' })
+    mkdirSync(join(f.profile, 'pnpm-lock.yaml'))
+    await expect(f.manager.update('dsh-mnemon')).resolves.toMatchObject({ updated: true, currentVersion: '0.5.22' })
+  })
+
+  it('auto-recovers an empty package shell after ERR_PNPM_EPERM via a clean install retry (#723)', async () => {
+    let f!: ReturnType<typeof profileFixture>
+    let calls = 0
+    const command = vi.fn<DshPluginCommand>(async args => {
+      calls++
+      const pkgDir = join(f.profile, 'node_modules', 'dsh-mnemon')
+      if (calls === 1) {
+        expect(args).toEqual(['add', 'dsh-mnemon@0.5.22', '--save-exact'])
+        json(join(f.profile, 'package.json'), { name: 'dsh-profile-desktop', dependencies: { 'dsh-mnemon': '0.5.22' } })
+        rmSync(join(pkgDir, 'package.json'))
+        return { exitCode: 1, output: '[ERR_PNPM_EPERM] EPERM: operation not permitted, rename' }
+      }
+      expect(args).toEqual(['install'])
+      expect(existsSync(pkgDir)).toBe(false)
+      mkdirSync(pkgDir, { recursive: true })
+      json(join(pkgDir, 'package.json'), { name: 'dsh-mnemon', version: '0.5.22' })
+      return { exitCode: 0, output: 'dependencies:\n- dsh-mnemon 0.5.21\n+ dsh-mnemon 0.5.22\n' }
+    })
+    f = profileFixture({
+      platform: 'win32',
+      installer: { installBundle: refusesInstalled() },
+      pluginCommand: command,
+    })
+    await expect(f.manager.update('dsh-mnemon')).resolves.toMatchObject({
+      updated: true, previousVersion: '0.5.21', currentVersion: '0.5.22', restartRequired: true,
+    })
+    expect(command).toHaveBeenCalledTimes(2)
+    expect(JSON.parse(readFileSync(join(f.profile, 'node_modules', 'dsh-mnemon', 'package.json'), 'utf8')).version).toBe('0.5.22')
+  })
+
+  it.each([true, false])('rolls back the Windows package and profile when recovery fails (had lockfile: %s)', async hadLockfile => {
+    let f!: ReturnType<typeof profileFixture>
+    const command = vi.fn<DshPluginCommand>(async args => {
+      const pkgDir = join(f.profile, 'node_modules', 'dsh-mnemon')
+      if (args[0] === 'add') {
+        json(join(f.profile, 'package.json'), { name: 'dsh-profile-desktop', dependencies: { 'dsh-mnemon': '0.5.22' } })
+        writeFileSync(join(f.profile, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n# mutated 0.5.22\n')
+        rmSync(join(pkgDir, 'package.json'))
+        rmSync(join(pkgDir, 'lib'), { recursive: true, force: true })
+      }
+      return { exitCode: 1, output: '[ERR_PNPM_EPERM] EPERM: operation not permitted, rename' }
+    })
+    f = profileFixture({
+      platform: 'win32',
+      installer: { installBundle: refusesInstalled() },
+      pluginCommand: command,
+    })
+    const pkgDir = join(f.profile, 'node_modules', 'dsh-mnemon')
+    mkdirSync(join(pkgDir, 'lib'), { recursive: true })
+    writeFileSync(join(pkgDir, 'lib', 'index.js'), 'export const running = "0.5.21"\n')
+    if (hadLockfile) writeFileSync(join(f.profile, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n# original 0.5.21\n')
+
+    await expect(f.manager.update('dsh-mnemon')).rejects.toThrow(/Restored previous dsh-mnemon@0\.5\.21; your memory data is intact\. Quit DSH completely/u)
+    expect(JSON.parse(readFileSync(join(f.profile, 'package.json'), 'utf8')).dependencies['dsh-mnemon']).toBe('0.5.21')
+    if (hadLockfile) expect(readFileSync(join(f.profile, 'pnpm-lock.yaml'), 'utf8')).toContain('# original 0.5.21')
+    else expect(existsSync(join(f.profile, 'pnpm-lock.yaml'))).toBe(false)
+    expect(JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8')).version).toBe('0.5.21')
+    expect(readFileSync(join(pkgDir, 'lib', 'index.js'), 'utf8')).toContain('0.5.21')
+    expect(f.manager.currentDshMnemonVersion).toBe('0.5.21')
+    expect(f.manager.restartStatus()).toBeUndefined()
+  })
+
+  it('does not report a broken empty shell as installed based on package.json alone (#723)', () => {
+    const f = profileFixture()
+    json(join(f.profile, 'package.json'), { name: 'dsh-profile-desktop', dependencies: { 'dsh-mnemon': '0.5.22' } })
+    rmSync(join(f.profile, 'node_modules', 'dsh-mnemon', 'package.json'))
+    expect(f.manager.currentDshMnemonVersion).toBe('0.5.21')
+    expect(f.manager.restartStatus()).toBeUndefined()
+  })
+
+  it('auto-recovers an empty package shell on the direct pnpm path after ERR_PNPM_EPERM (#723)', async () => {
+    const f = profileFixture({ pnpm: true, installer: null, platform: 'win32' })
+    let calls = 0
+    f.run.mockImplementation(async (_command, args) => {
+      calls++
+      const pkgDir = join(f.profile, 'node_modules', 'dsh-mnemon')
+      if (calls === 1) {
+        expect(args).toEqual(['add', 'dsh-mnemon@0.5.22', '--save-exact'])
+        json(join(f.profile, 'package.json'), { name: 'dsh-profile-desktop', dependencies: { 'dsh-mnemon': '0.5.22' } })
+        rmSync(join(pkgDir, 'package.json'))
+        return { stdout: '', stderr: '[ERR_PNPM_EPERM] EPERM: operation not permitted, rename', exitCode: 1 }
+      }
+      expect(args).toEqual(['install'])
+      expect(existsSync(pkgDir)).toBe(false)
+      mkdirSync(pkgDir, { recursive: true })
+      json(join(pkgDir, 'package.json'), { name: 'dsh-mnemon', version: '0.5.22' })
+      return { stdout: 'Done', stderr: '', exitCode: 0 }
+    })
+    await expect(f.manager.update('dsh-mnemon')).resolves.toMatchObject({
+      updated: true, previousVersion: '0.5.21', currentVersion: '0.5.22', restartRequired: true,
+    })
+    expect(calls).toBe(2)
   })
 })

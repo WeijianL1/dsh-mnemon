@@ -1,4 +1,5 @@
 import { descriptor } from './descriptor.ts'
+import * as providerSdk from 'dsh-mnemon-source-memory-spaces/provider-sdk'
 import type { JsonValue } from 'dsh-mnemon-source-memory-spaces/provider-sdk'
 import type { MemorySpaceAuthority } from 'dsh-mnemon-source-memory-spaces/provider-sdk'
 import type { Insight, MemoryBody as MemorySpace, MemoryListRequest, RememberRequest, SearchRequest } from 'dsh-mnemon-source-memory-spaces/provider-sdk'
@@ -20,6 +21,12 @@ function insight(value: unknown): Insight | undefined {
     ...(score === undefined ? {} : { score }),
     ...(createdAt === undefined ? {} : { createdAt }),
   }
+}
+
+function isEndpointMissing(error: unknown): boolean {
+  const status = typeof error === 'object' && error !== null ? (error as { status?: unknown }).status : undefined
+  if (typeof status === 'number') return status === 404
+  return error instanceof Error && /^[^:]+ HTTP 404\b/u.test(error.message)
 }
 
 export class RetainDbProvider extends HttpMemoryProvider implements MemoryProviderAdapter {
@@ -75,16 +82,21 @@ export class RetainDbProvider extends HttpMemoryProvider implements MemoryProvid
     const connection = this.connection(body)
     const params = new URLSearchParams({ project: String(connection.project), include_pending: 'true' })
     let payload: unknown
-    try {
-      if (String(connection.userId) === '*') throw new Error('project-wide scope uses the collection endpoint')
-      payload = await this.request(body, `/v1/memory/profile/${encodeURIComponent(String(connection.userId))}?${params}`, {
-        headers: this.headers(connection, '/v1/memory/profile'),
-        signal,
-      })
-    } catch {
-      if (String(connection.userId) !== '*') params.set('user_id', String(connection.userId))
+    if (String(connection.userId) === '*') {
       params.set('limit', String(Math.min(Math.max(request.limit ?? 200, 1), 200)))
       payload = await this.request(body, `/v1/memories?${params}`, { headers: this.headers(connection, '/v1/memories'), signal })
+    } else {
+      try {
+        payload = await this.request(body, `/v1/memory/profile/${encodeURIComponent(String(connection.userId))}?${params}`, {
+          headers: this.headers(connection, '/v1/memory/profile'),
+          signal,
+        })
+      } catch (error) {
+        if (!isEndpointMissing(error)) throw error
+        params.set('user_id', String(connection.userId))
+        params.set('limit', String(Math.min(Math.max(request.limit ?? 200, 1), 200)))
+        payload = await this.request(body, `/v1/memories?${params}`, { headers: this.headers(connection, '/v1/memories'), signal })
+      }
     }
     return firstArray(payload, 'memories', 'results').map(insight).filter((item): item is Insight => item !== undefined)
       .filter(item => request.category === undefined || item.category === request.category)
@@ -105,7 +117,8 @@ export class RetainDbProvider extends HttpMemoryProvider implements MemoryProvid
     let payload: unknown
     try {
       payload = await this.request(body, '/v1/memory', { headers: this.headers(connection, '/v1/memory'), json, signal })
-    } catch {
+    } catch (error) {
+      if (!isEndpointMissing(error)) throw error
       const { write_mode: _writeMode, ...legacy } = json
       payload = await this.request(body, '/v1/memories', { headers: this.headers(connection, '/v1/memories'), json: legacy, signal })
     }
@@ -122,18 +135,26 @@ export class RetainDbProvider extends HttpMemoryProvider implements MemoryProvid
     const connection = this.connection(body)
     try {
       await this.request(body, `/v1/memory/${encodeURIComponent(id)}`, { method: 'DELETE', headers: this.headers(connection, '/v1/memory'), signal })
-    } catch {
+    } catch (error) {
+      if (!isEndpointMissing(error)) throw error
       await this.request(body, `/v1/memories/${encodeURIComponent(id)}`, { method: 'DELETE', headers: this.headers(connection, '/v1/memories'), signal })
     }
     return { action: 'deleted', provider: this.id, id }
   }
 
   private headers(connection: Record<string, string | number | boolean>, path: string): HeadersInit {
-    const token = String(connection.apiKey ?? '').replace(/^Bearer\s+/iu, '')
+    const rawKey = String(connection.apiKey ?? '').trim()
+    const auth = typeof providerSdk.bearerAuthHeader === 'function'
+      ? providerSdk.bearerAuthHeader(rawKey)
+      : (() => {
+          const stripped = rawKey.replace(/^Bearer(?:\s+|$)/iu, '').trim()
+          return stripped === '' ? undefined : `Bearer ${stripped}`
+        })()
+    const token = auth?.slice('Bearer '.length)
     return {
-      Authorization: `Bearer ${token}`,
+      ...(auth === undefined ? {} : { Authorization: auth }),
       'x-sdk-runtime': 'dsh-mnemon',
-      ...(path.startsWith('/v1/memory') || path.startsWith('/v1/context') ? { 'X-API-Key': token } : {}),
+      ...(token !== undefined && (path.startsWith('/v1/memory') || path.startsWith('/v1/context')) ? { 'X-API-Key': token } : {}),
     }
   }
 }

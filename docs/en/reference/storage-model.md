@@ -1,6 +1,6 @@
 # Storage and the Memory Model
 
-[简体中文](../../zh-CN/reference/storage-model.md) | **English** | [Documentation Center](../README.md)
+[简体中文](../../zh-CN/reference/storage-model.md) | **English** | [Documentation](../README.md)
 
 ## Why three kinds of memory
 
@@ -31,11 +31,15 @@ recall active Memory Spaces
 follow an exact cold reference when full text is required
 ```
 
+## Workspace participation
+
+Storage scope chooses where data lives; [`excludedWorkspaces`](./configuration.md#excluding-a-workspace-from-memory) chooses which workspace conversations may use Mnemon. Exclusion defaults to an empty list, applies across all storage scopes, and includes child agents even when they use a different cwd. Existing data and conversation history remain intact. The workbench marks exclusions and permits inspection; removing an exclusion restores memory participation.
+
 ## Cross-agent sharing boundary
 
 Sharing does not broadcast conversations or files. Mnemon-enabled agents can share durable Native facts when each integrates Mnemon and can access the same storage root and recognized Stores. Third-party Providers share through their own workspace, user, bank, project or container scope. Runtime and Documents do not automatically enter other agents' context.
 
-Use `global` for a common local root, `custom` for an explicitly agreed root, or `workspace` to constrain sharing to a project. Concurrent processes rely on the Provider's own consistency guarantees; stop all users before offline copying or directly modifying local databases. See [Operations](../guides/operations.md#backup-and-recovery).
+[Choose a cross-agent sharing scope](./configuration.md#choose-a-cross-agent-sharing-scope) says which scope suits which kind of sharing. Concurrent processes rely on the Provider's own consistency guarantees; stop all users before offline copying or directly modifying local databases. See [Operations](../guides/operations.md#backup-and-recovery).
 
 ## Unified Root Directory
 
@@ -45,22 +49,54 @@ Use `global` for a common local root, `custom` for an explicitly agreed root, or
 |   +-- memories.json
 |   +-- USER.md
 |   +-- MEMORY.md
+|   +-- archived/                  # local archive, only when no Memory Space could take one
+|       +-- MEMORY.md
+|       +-- memories.jsonl
 +-- documents/
 |   +-- index.json
 |   +-- active/
 |   +-- archived/
++-- skills/                        # Skills; never a Mnemon Pack component
+|   +-- ledger.json
+|   +-- evals.json
+|   +-- trajectories/
+|   +-- versions/
+|   +-- market/
+|   +-- trash/
 +-- data/
 |   +-- .dsh-memory-bodies.json
 |   +-- <memory-space-id>/
 |       +-- mnemon.db
 +-- state/
+    +-- machine.json              # this machine's identity and name; 0600; excluded from Mnemon Packs
+    +-- tombstones.json           # deletions this machine has already exported; excluded from Mnemon Packs
+    +-- runtime-index.json        # the runtime entries the last export carried; excluded from Mnemon Packs
+    +-- review-ledger.json        # reconciliation proposals awaiting a decision; 0600; excluded from Mnemon Packs
+    +-- idle-review/              # local per-session attempt/cooldown watermarks; opt-in; never Packed or synced
     +-- memory-providers.json     # third-party connection control plane; 0600; excluded from Mnemon Packs
+    +-- sync-git.json             # Git sync configuration; 0600 when it holds a token; excluded from Mnemon Packs
+    +-- sync/
+        +-- git/                  # disposable Git mirror of the sync branch; never a Pack component
 ```
 
-`storageScope` determines the entire root, not just the Mnemon databases. The `workspace` scope resolves an independent `<workspace>/.mnemon` for every registered DSH workspace. The opt-in `runtimeUserScope=global` is the sole split-root exception: Runtime reads USER.md from the global root while MEMORY.md and every other component remain under the selected root. Workbench tasks use the inspected workspace; conversation tools and lifecycle hooks use their owning session's cwd and pinned View. `state/memory-providers.json` stores third-party endpoints, target URIs, identities, and optional credentials. Its mode is `0600`; the Host returns configured field names, never saved credential values.
+`storageScope` selects this whole root, not just the Mnemon databases; [Storage scopes](./configuration.md#storage-scopes) gives the root each scope resolves to. Opt-in split-root overrides allow individual components to share the global root while keeping `MEMORY.md` isolated per workspace: `runtimeUserScope=global` reads `USER.md` from the global root, `documentsScope=global` shares the global Project Documents library, and `memorySpacesScope=global` shares the global Memory Spaces databases and Provider registry. A Mnemon Pack or Git sync still operates on one selected root without silently mixing separate global roots. Workbench tasks use the inspected workspace; conversation tools and lifecycle hooks use their owning session's cwd and pinned View. Host path resolution never creates files or changes old roots.
 
-The `workspaces` layout keeps all four areas under `<central-root>/workspaces/<workspace-path-hash>/`; Host path resolution never creates files or changes old roots. Only explicit `runtimeUserScope: global` places USER.md outside that workspace subtree.
+The files under `state/`:
 
+- `memory-providers.json` stores third-party endpoints, target URIs, identities, and optional credentials. Its mode is `0600`; the Host returns configured field names, never saved credential values.
+- `sync-git.json` holds the Git sync configuration: repository URL, branch, remote directory, commit identity, the automatic sync interval in minutes (`autoBackupMinutes`, `0` is off) and an optional token that HTTPS remotes use. It follows the same mode `0600` rule and the same redaction, and it is part of neither Config nor a Mnemon Pack.
+- The mirror under `sync/git` is a disposable Git work tree of the sync branch: push and pull work there so the storage root is never made a Git work tree, and deleting the mirror costs one fetch, never data. The mirror names the repository it was filled from in its own Git config (`mnemon.origin`) and is rebuilt for another one, so one repository's history never reaches another.
+- `sync/last-run.json` records when the last sync or merge finished, so the page can still say so after a restart and automatic sync can resume its interval instead of restarting the countdown from zero.
+- `machine.json` records the identity every export is stamped with: a generated id, a label taken from the hostname unless the user renamed the machine, and the creation time.
+- `tombstones.json` records deletions this machine has already exported, and `runtime-index.json` records the runtime entries the last export carried; together they let a merge distinguish "this machine deleted it" from "this machine never had it", so an older pack cannot resurrect a deletion.
+- `review-ledger.json` holds reconciliation proposals and the opinions left on them, newest first, and is capped at 200 entries.
+
+None of `machine.json`, `tombstones.json`, `runtime-index.json` and `review-ledger.json` is a Pack component, so none of them syncs: a machine's identity and its review history stay on the machine that produced them.
+
+
+`state/idle-review/<sha256(parentSessionId)>.json` is a separate version-1 Host file containing the original session ID, safe integer `attempts`, and `lastReviewAttemptAt` (milliseconds, or `null` for an empty state). The root is the runtime graph actually serving that parent, independent of Source/View selection and the global USER.md option. Missing files start empty; malformed JSON, unknown versions, invalid IDs/numbers, files over 16 KiB and non-ENOENT I/O failures pause automatic review. New files use `0600` and the directory `0700` where supported.
+
+Reservations use a short synchronous read/check/atomic-replace critical section guarded by an exclusive per-session `<hash>.json.lock` directory. Independent Hosts sharing a local root cannot both reserve the same budget: contention immediately pauses the losing automatic review. Locks are never stolen automatically. A crash can leave a reservation consumed or a lock abandoned; stop all affected Hosts before repairing state/removing an abandoned lock, then continue the conversation to check the state again. This is a local-filesystem guarantee; network filesystems must provide equivalent exclusive-directory creation and atomic replacement semantics. A failed replacement preserves the previous file. Watermarks and temporary files stay out of Packs and Git sync. They contain no conversation content or completion replay and have no automatic retention cleanup. Disabling the setting or rolling back does not delete them; manually deleting a session file resets its quota.
 
 ## Runtime Memory
 
@@ -84,40 +120,62 @@ updated_at
 target
 importance
 branches (optional)
+pinned (optional)
 ```
 
 `branches` holds an optional list of git branch names for `target=memory` entries. An entry without `branches` (or with an empty list) is visible on every branch. When a session's workspace is a git working tree on branch `B`, the per-turn Runtime snapshot hides `memory` entries whose `branches` list does not include `B`; in non-git workspaces and at detached HEAD, every entry is projected. `USER.md` entries never carry `branches`.
 
 `USER.md` and `MEMORY.md` are deterministic derived files of the complete store. Each item is normalized to one line, and items are separated by a line containing only `§`; `§` is a reserved character. During startup and prompt assembly, the control layer repairs missing or manually modified projections from the JSON source. Branch filtering applies only to the prompt projection, never to these files.
 
-The Runtime Source adds a metadata line before each entry in the model-facing snapshot:
+The Runtime Source adds a metadata line before an entry only when it has non-default annotations in the model-facing snapshot:
 
 ```text
 [importance=critical; created=14d; updated=2d]
 Prefer concise replies.
 ```
 
-`created` and `updated` are elapsed whole 24-hour days since the stored timestamps, computed once when the projection is captured. Ages below one day are `0d`; future timestamps show `future`, and unparseable timestamps show `unknown`. One capture time covers both roots when the user profile is global. The current turn retains its captured ages; the next turn recalculates them even if the storage revision has not changed.
+`created` and `updated` are elapsed whole 24-hour days since the stored timestamps, computed once when the projection is captured. Ages below one day default to `0d` and are omitted, as is `importance=normal`; an entry with no remaining annotations has no metadata line. Future timestamps still show `future`, and unparseable timestamps show `unknown`. One capture time covers both roots when the user profile is global. The current turn retains its captured ages; the next turn recalculates them even if the storage revision has not changed.
+
+The model-facing text omits the revision hash, entry counts and storage-quota statistics; revision checks remain in the Source protocol and monitoring stays available through management/UI. File boundaries and all visible entries, including low-importance entries, remain. This format change does not classify or defer memory content.
+
+By default, conversation history keeps a bounded group of complete Mnemon View snapshots as user-role quoted data. Unchanged content in the same authority scope is reused, including after session resume. Runtime additions and age updates append until another snapshot would exceed four snapshots or 64 KiB of UTF-8 text. At that point the group is replaced by the complete current snapshot. A current snapshot larger than 64 KiB is still kept in full, alone.
+
+Removed or corrected Runtime facts, changed permissions, Sources, workspace, branch or opaque ReadGrants trigger a checkpoint by default before the next applicable model request, even if the rendered text is identical. Runtime supplies scope and visible-entry digests in Source-owned provenance; unknown or truncated projections are compared conservatively in full. The latest snapshot represents the current projected state, while absence can still mean filtering or a projection budget, not deletion from storage. Original snapshots and replacement provenance remain in DSH's append-only audit log. Upgrade cleanup recognizes this producer's older `recall` messages only when they contain the complete built-in Runtime snapshot envelope or a canonical official truncation with known structure and the SDK ellipsis; ordinary recalls, guidance, user messages and other producers remain unchanged. Cleanup requires the plugin to be active and preserves existing pinned View and delegated-agent leases.
+
+The [optional snapshot compaction backend](./configuration.md#snapshot-compaction) keeps updates append-only when complete Runtime snapshots prove that authority and branch visibility are compatible. It filters the original Runtime projection out of the compaction model's input, even when the latest correction has not reached the session tail. The remaining authorized Source fragments and ordinary conversation can still be summarized. Snapshots that predate fragment attribution or fail an authority check are omitted from that summary. On a successful compaction, surviving old copies are retired before the next applicable model request and the current View is restored if needed. The additional metadata belongs to Session events. Existing Runtime and Pack formats require no migration.
 
 These lines annotate the unchanged entry content. `old_text` / `oldText` must match content only, excluding the metadata line. Recorded importance and age never outrank current instructions. JSON, on-disk Markdown, content matching, entry order and storage capacity remain unchanged. Annotations count toward the existing model projection character budget, so even the default Strategy can truncate or omit entries when there are many short records. Its guidance states that snapshots are budget-limited and that absence does not mean deletion; light-context can impose a smaller budget.
+
+### Pinned Runtime entries
+
+Use **Pin / Unpin** on the Runtime page. Pins are an explicit human setting, independent of importance; existing records without `pinned` remain unpinned. Each target shows its pinned count and projection usage. The reserved budget is **1,536 characters per target**, including pin labels and importance annotations. A pin that exceeds this quota is refused without changing data. Unpin remains available to recover an oversized imported or manually edited set.
+
+Visible pins from both USER and MEMORY precede all ordinary entries in a turn. The official layered and general Strategies reserve their complete text inside the existing View ceiling, including scoped and light-context configurations. If the ceiling cannot contain the pins, composition returns an explicit error asking to unpin or increase the View budget. A custom Strategy must honor the Source's `hints.minimumProjectionCharacters` (the public `reserveMemoryProjection` SDK helper can do this); Runtime refuses to truncate pins. An explicitly disabled/excluded Source, filtered branch or a subagent without Runtime inheritance does not acquire memory through pinning. Pins ensure presence in an admitted projection, not model obedience or authority over current instructions.
+
+Capacity maintenance retains pinned originals in hot memory before importance ranking, and sends only unpinned working-memory entries to Providers or the local archive. USER compaction receives only unpinned entries; the Host and Source retain pinned originals verbatim. If the pinned set and pending write cannot fit the hard storage limit, the operation fails before any model/Provider work. The usual 70% compaction target is soft and gives way to pins. Manual content edits preserve the flag; explicit removal still removes an entry.
+
+Packs, sync merge, overflow packing and metadata-based restore preserve the optional boolean. For identical text, an explicitly newer pin/unpin wins; a legacy copy without the field cannot clear a local decision. Keep all writing/syncing installations on a release with pin support: older versions can discard unknown fields, so downgrade roundtrips are not supported for pins. Updated Sources refuse to enable pins or run pinned maintenance with an older Host SDK; ordinary unpinned use remains available. Markdown exports remain plain derived text and do not carry pin metadata.
 
 ### Operations
 
 - `add` writes an independent new fact; exactly identical content is not added twice.
 - `replace` and `remove` first match the normalized full content of `old_text` within the requested `target`, then replace or remove that entire item. One exact match takes precedence even when other items contain the same text.
 - When no full-content match exists, a unique substring still locates the item.
-- Zero matches, duplicate exact matches, and ambiguous substring matches are rejected without changing the store; no fuzzy mutation is performed. Branch tags control projection and are not mutation selectors.
+- Runtime collapses legacy duplicates with the same normalized content, target and branch scope. It keeps the newest copy and the latest explicit pin decision. A replacement that would recreate a same-scope duplicate is rejected with instructions to consolidate the entries.
+- Zero matches or ambiguous matches are rejected. Equal text in different branch scopes stays distinct. Branch tags control projection and do not select a mutation target.
 
 ### Capacity
+
+Capacity maintenance distinguishes entries with the same text by their branch scope. Each scoped pin must be retained, and the local archive keeps the scope of each entry it moves out of Runtime.
 
 | Target | Default limit | Maintenance method |
 |---|---:|---|
 | `USER.md` | 4 KiB | A local no-tool worker merges conservatively; content never enters a Memory Space |
-| `MEMORY.md` | 10 KiB | The Host archives exact committed entries, then deterministically packs the hot remainder |
+| `MEMORY.md` | 10 KiB | The Host archives exact committed entries, then deterministically packs the remainder it keeps in runtime memory; with no Memory Space that can take them, the entries it does not keep go to `runtime/archived/` |
 
-Both limits are configurable as `runtimeMemory.userLimitBytes` and `runtimeMemory.memoryLimitBytes`; see [Runtime Memory budgets](./configuration.md#runtime-memory-budgets). With the Layered strategy, capacity maintenance starts when an authorized write would exceed the limit; other strategies reject that write instead. Named tools, generic Actions, background child Agents and browser management share the same Host workflow. Browser writes use the selected storage scope without requiring an open user conversation. Archive failures preserve hot memory and return an error. Standalone Sources retain their own storage semantics; custom Strategies do not implicitly inherit default archival.
+Both limits are configurable as `runtimeMemory.userLimitBytes` and `runtimeMemory.memoryLimitBytes`; see [Runtime Memory budgets](./configuration.md#runtime-memory-budgets). With the Layered strategy, capacity maintenance starts when an authorized write would exceed the limit; other strategies reject that write instead. Named tools, generic Actions, background child Agents and browser management share the same Host workflow. Browser writes use the selected storage scope without requiring an open user conversation. Archive failures preserve runtime memory and return an error. With no Memory Space that could take the archive at all, the Runtime Source moves the entries it does not keep to `runtime/archived/` instead, under the same lock and before it commits. Standalone Sources retain their own storage semantics; custom Strategies do not implicitly inherit default archival.
 
-Capacity is measured from the stored content and entry delimiters in UTF-8 bytes, excluding prompt-only metadata. A single item is limited to 8 KiB. On an overflowing `add`, `replace`, or `remove`, the Host rechecks the source revision before any Provider write. With one eligible writable Memory Space it routes without a model; with several spaces, workers see only bounded routing excerpts and return destination ids, never rewritten memory. Mnemon Native reuses exact content from a readonly namespace snapshot, groups identical pending entries, and imports the remaining originals once per destination through a schema-v1 draft with `--no-diff`. Similar but distinct facts cannot be skipped or semantically replace each other during archival. Other Providers use their adapter write semantics. The Host requires one exact terminal receipt per source (and exact Recall evidence for a skipped duplicate), then selects the retained entries by importance within a byte budget and commits that remainder together with the pending mutation under the original revision fence. A Provider cannot share the local filesystem transaction, so a later revision conflict or concurrent external write may leave already archived duplicates; existing hot facts remain protected by the revision fence.
+Capacity is measured from the stored content and entry delimiters in UTF-8 bytes, excluding prompt-only metadata. A single item is limited to 8 KiB. On an overflowing `add`, `replace`, or `remove`, the Host rechecks the source revision before any Provider write. With one eligible writable Memory Space it routes without a model; with several spaces, workers see only bounded routing excerpts and return destination ids, never rewritten memory. Mnemon Native reuses exact content from a readonly namespace snapshot, groups identical pending entries, and imports the remaining originals once per destination through a schema-v1 draft with `--no-diff`. Similar but distinct facts cannot be skipped or semantically replace each other during archival. Other Providers use their adapter write semantics. The Host requires one exact terminal receipt per source (and exact Recall evidence for a skipped duplicate), then selects the retained entries by importance within a byte budget and commits that remainder together with the pending mutation under the original revision fence. A Provider cannot share the local filesystem transaction, so a later revision conflict or concurrent external write may leave already archived duplicates; existing runtime memory entries remain protected by the revision fence.
 
 ## Project Documents
 
@@ -205,6 +263,23 @@ location      local store/CLI scope, or remote endpoint + provider scope
 
 Third-party visibility is determined by its provider scope, such as service plus URI, workspace/peers, bank, project/user, knowledge directory, or container. No provider extends sharing to `runtime/` or `documents/`; “shared third-tier memory” must not be presented as automatic sharing of the complete DSH context.
 
+## Skills
+
+Skills manages files DSH already reads; it never joins a turn's View. The skills themselves stay in DSH's skill roots — `<project>/.dsh/skills`, `<project>/.agents/skills`, `$DSH_HOME/skills` (`~/.dsh/skills`) and `$DSH_AGENTS_HOME/skills` (`~/.agents/skills`) — and every write to them is fenced by the file's SHA-256. What Skills keeps about them lives in the storage root's `skills/` folder:
+
+| Path | Holds | Kept |
+|---|---|---|
+| `ledger.json` | Suggestions, drafts, the review log, the summaries of recorded conversations, the version index and market installs | The newest 200 reviews and 60 drafts |
+| `evals.json` | Test cases and backtest runs | 40 cases and 20 runs per skill |
+| `trajectories/<id>.json` | One recorded conversation: its numbered steps and the review's notes on them, with secrets redacted | The newest 100; pinned records and those a suggestion or case cites go last |
+| `versions/<skill>/<id>.md` | Each earlier `SKILL.md`, for comparing and restoring | 30 per skill |
+| `market/registries.json`, `market/cache/<id>.json` | The sources added in the market and the last list each published | Until removed; refreshed after six hours |
+| `trash/` | Skill folders that were deleted, or replaced by an update or a restore | Until you delete them by hand |
+
+The folder is written under the storage lock with atomic replacement, and it follows the storage scope like the other Sources. It is not part of a Mnemon Pack, so neither ZIP backup nor Git sync carries it; the skills themselves are ordinary files in their roots. Its settings are configuration, under `skills` in the `mnemon` entry; see [Skills settings](./configuration.md#skills-settings).
+
+Update suggestions and drafts add an optional `origin` to version-1 `ledger.json`: the absolute skill-file `path` and, for project skills, the owning `workspace`. These local paths come from the Source catalog, not model or browser input. Older project records use the exact cited review trajectory when its workspace is unambiguous; unresolved records retain their content and show recovery instructions. Reads do not rewrite the ledger, and no skill files are moved. Older releases can read the additive fields but do not enforce their binding, so downgrading restores the previous cross-workspace limitation. Human management still requires confirmation and revision checks; this metadata grants no model View access.
+
 ## Four Relationship Types
 
 Mnemon Native preserves `temporal`, `semantic`, `causal`, and `entity` relationships. Hindsight projects its provider graph, and Holographic derives local entity/semantic relationships. Providers without graph edges contribute bounded disconnected nodes; adapters never invent unsupported relationships. The UI hides Related, Link, Browse, and Forget where the selected provider does not support them.
@@ -213,9 +288,15 @@ Mnemon Native preserves `temporal`, `semantic`, `causal`, and `entity` relations
 
 | Data | Authoritative source | Derived/cache |
 |---|---|---|
-| Hot memory | `runtime/memories.json` | `USER.md`, `MEMORY.md` |
+| Runtime memory | `runtime/memories.json` | `USER.md`, `MEMORY.md` |
 | Documents | `documents/index.json` + managed Markdown | excerpts, search ranking, status aggregation |
 | Mnemon Native catalog | `data/.dsh-memory-bodies.json` + on-disk Stores | Web status aggregation |
 | Third-party connections | `state/memory-providers.json` | redacted provider capabilities and status |
+| Git sync configuration | `state/sync-git.json` | `state/sync/git` mirror; the configured remote branch |
+| Machine identity | `state/machine.json`: the id, the name, and `labelSource` (`hostname` follows the host name, `custom` was typed) | the `machine` field of an export and of a sync status |
+| Cross-machine deletions | `state/tombstones.json` | `state/runtime-index.json`, which is what a later export diffs against |
+| Reconciliation proposals | `state/review-ledger.json` | the review card; an accepted proposal is applied to the Sources, never to the ledger |
 | Long-term memory | Mnemon `mnemon.db` or remote provider | graph projection and cross-provider rank fusion |
-| Review watermark | Host process memory | status-page snapshot; not yet persisted |
+| Skills | The `SKILL.md` folders in DSH's skill roots | the catalog the Skills page shows; `skills/` versions, installs and market caches |
+| Skill evolution | `skills/ledger.json`, `skills/evals.json`, `skills/trajectories/` | the Evolution count, the Status card and the line under each turn |
+| Review quota and cooldown watermarks | Host process memory by default; `state/idle-review/` when persistence is enabled | status-page snapshot; never Packed or synced |
